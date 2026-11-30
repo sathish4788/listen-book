@@ -9,6 +9,10 @@ import {
 } from '../src/server/textCleaner.ts';
 import { chunkSegments, splitSentences } from '../src/server/chunker.ts';
 import { parseDocxBuffer } from '../src/server/documentParser.ts';
+import {
+  findStoryStartTarget,
+  getChapterBoundsForChunk,
+} from '../src/lib/bookNavigation.ts';
 
 test('strips repeated running headers, footers, and standalone page numbers', () => {
   const pages = [
@@ -114,4 +118,137 @@ test('cleanBodyProse and chapter heading heuristics', () => {
   );
   assert.equal(isChapterHeading('Chapter 3: Deep Focus'), true);
   assert.equal(isChapterHeading('Just a regular sentence.', { fontSize: 11, medianFontSize: 11 }), false);
+});
+
+test('skips cover and table of contents directly to Prologue and computes chapter bounds', () => {
+  const sampleChunks = [
+    {
+      index: 0,
+      chapterIndex: 0,
+      chapterTitle: 'Cover',
+      pageStart: 1,
+      pageEnd: 1,
+      text: 'The Great Journey. Copyright 2025.',
+      charCount: 34,
+      estimatedDurationSec: 3,
+      sentences: [{ index: 0, text: 'The Great Journey.', startChar: 0, endChar: 18 }],
+    },
+    {
+      index: 1,
+      chapterIndex: 1,
+      chapterTitle: 'Contents',
+      pageStart: 2,
+      pageEnd: 2,
+      text: 'Contents. Prologue 5. Chapter 1 12. Chapter 2 28. Chapter 3 44.',
+      charCount: 63,
+      estimatedDurationSec: 5,
+      sentences: [{ index: 0, text: 'Contents.', startChar: 0, endChar: 9 }],
+    },
+    {
+      index: 2,
+      chapterIndex: 2,
+      chapterTitle: 'Prologue',
+      pageStart: 5,
+      pageEnd: 5,
+      text: 'Prologue. The rain fell steadily across the harbor as the ship departed.',
+      charCount: 72,
+      estimatedDurationSec: 6,
+      sentences: [{ index: 0, text: 'Prologue.', startChar: 0, endChar: 9 }],
+    },
+    {
+      index: 3,
+      chapterIndex: 2,
+      chapterTitle: 'Prologue',
+      pageStart: 6,
+      pageEnd: 6,
+      text: 'No one on the pier expected the voyage to change everything.',
+      charCount: 60,
+      estimatedDurationSec: 5,
+      sentences: [
+        {
+          index: 0,
+          text: 'No one on the pier expected the voyage to change everything.',
+          startChar: 0,
+          endChar: 60,
+        },
+      ],
+    },
+    {
+      index: 4,
+      chapterIndex: 3,
+      chapterTitle: 'Chapter 1: Departure',
+      pageStart: 12,
+      pageEnd: 12,
+      text: 'Chapter 1: Departure. Morning sunlight broke over the water.',
+      charCount: 60,
+      estimatedDurationSec: 5,
+      sentences: [{ index: 0, text: 'Chapter 1: Departure.', startChar: 0, endChar: 21 }],
+    },
+  ];
+
+  const target = findStoryStartTarget(sampleChunks);
+  assert.ok(target);
+  assert.equal(target.chunkIndex, 2);
+  assert.equal(target.label, 'Prologue');
+  assert.equal(target.kind, 'prologue');
+
+  const bounds = getChapterBoundsForChunk(sampleChunks, 2);
+  assert.equal(bounds.startChunkIndex, 2);
+  assert.equal(bounds.endChunkIndex, 3);
+  assert.equal(bounds.title, 'Prologue');
+});
+
+test('repairs U+FFFD dash glyphs between letters and ignores pull-quote pseudo headings', () => {
+  assert.equal(
+    cleanBodyProse('A journey of self\ufffddiscovery and never\ufffdending growth.'),
+    'A journey of self-discovery and never-ending growth.'
+  );
+  assert.equal(
+    isChapterHeading('your life."Eckhart Tolle', { fontSize: 16, medianFontSize: 11 }),
+    false
+  );
+});
+
+test('skips Contents directly to Introduction when a book opens with Contents -> Introduction -> Part 1', () => {
+  const sampleChunks = [
+    {
+      index: 0,
+      chapterIndex: 0,
+      chapterTitle: 'Contents',
+      pageStart: 2,
+      pageEnd: 2,
+      text: 'Contents. Introduction. Part 1: Happiness 9. Part 2: Habits 43.',
+      charCount: 63,
+      estimatedDurationSec: 5,
+      sentences: [{ index: 0, text: 'Contents.', startChar: 0, endChar: 9 }],
+    },
+    {
+      index: 1,
+      chapterIndex: 1,
+      chapterTitle: 'INTRODUCTION',
+      pageStart: 3,
+      pageEnd: 3,
+      text: 'INTRODUCTION. Welcome to the journey of mastering your mind.',
+      charCount: 60,
+      estimatedDurationSec: 5,
+      sentences: [{ index: 0, text: 'INTRODUCTION.', startChar: 0, endChar: 13 }],
+    },
+    {
+      index: 2,
+      chapterIndex: 2,
+      chapterTitle: 'PART 1',
+      pageStart: 5,
+      pageEnd: 5,
+      text: 'PART 1. Happiness and mindfulness.',
+      charCount: 34,
+      estimatedDurationSec: 3,
+      sentences: [{ index: 0, text: 'PART 1.', startChar: 0, endChar: 7 }],
+    },
+  ];
+
+  const target = findStoryStartTarget(sampleChunks);
+  assert.ok(target);
+  assert.equal(target.chunkIndex, 1);
+  assert.equal(target.label, 'INTRODUCTION');
+  assert.equal(target.kind, 'intro');
 });

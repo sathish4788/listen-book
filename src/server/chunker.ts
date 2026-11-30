@@ -130,9 +130,12 @@ export function chunkSegments(
 
   const chunks: TextChunk[] = [];
   const updatedChapters: ChapterInfo[] = chapters.map((c) => ({ ...c }));
-  const chapterLookup = new Map<string, number>();
+  const chapterQueues = new Map<string, number[]>();
   for (const ch of updatedChapters) {
-    chapterLookup.set(ch.title.toLowerCase(), ch.index);
+    const key = ch.title.toLowerCase();
+    const list = chapterQueues.get(key) ?? [];
+    list.push(ch.index);
+    chapterQueues.set(key, list);
   }
   const chapterStartAssigned = new Set<number>();
 
@@ -194,7 +197,8 @@ export function chunkSegments(
   for (const seg of segments) {
     if (seg.isHeading) {
       flushBuffer();
-      const matched = chapterLookup.get(seg.text.toLowerCase());
+      const queue = chapterQueues.get(seg.text.toLowerCase());
+      const matched = queue && queue.length > 0 ? queue.shift() : undefined;
       if (matched !== undefined) {
         currentChapterIndex = matched;
         currentChapterTitle = updatedChapters[matched].title;

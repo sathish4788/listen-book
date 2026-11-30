@@ -52,7 +52,7 @@ export const TOC_DOT_LEADER_RE = /\.{4,}\s*\d+\s*$/;
 
 const CHAPTER_HEADING_PATTERNS: RegExp[] = [
   /^(chapter|part|book|section|unit|module|appendix)\s+([0-9ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b/i,
-  /^(prologue|epilogue|introduction|preface|foreword|afterword|conclusion|acknowledgments?|abstract|executive summary|references|bibliography)\b/i,
+  /^(prologue|epilogue|introduction|preface|foreword|afterword|conclusion|acknowledgments?|abstract|executive summary|references|bibliography|thank you note|additional resources)\b/i,
   /^\d{1,2}(\.\d{1,2})?\s+[A-Z][A-Za-z0-9 ,:'"-]{2,80}$/,
 ];
 
@@ -63,6 +63,9 @@ export function normalizeUnicodeText(text: string): string {
     .replace(/\ufb02/g, 'fl')
     .replace(/\ufb03/g, 'ffi')
     .replace(/\ufb04/g, 'ffl')
+    // Some PDF fonts map soft/non-breaking hyphens to U+FFFD between word letters
+    .replace(/(?<=[A-Za-z])\ufffd(?=[A-Za-z])/g, '-')
+    .replace(/\ufffd/g, '')
     .replace(/\u00a0/g, ' ')
     .replace(/[\u200b\ufeff]/g, '')
     .normalize('NFKC')
@@ -270,9 +273,11 @@ export function isChapterHeading(
     typeof options.fontSize === 'number' &&
     typeof options.medianFontSize === 'number' &&
     options.medianFontSize > 0 &&
-    options.fontSize >= options.medianFontSize * 1.28 &&
-    !cleaned.endsWith('.') &&
-    cleaned.split(/\s+/).length <= 14
+    options.fontSize >= options.medianFontSize * 1.48 &&
+    /^[A-Z0-9]/.test(cleaned) &&
+    !/["\u201c\u201d]/.test(cleaned) &&
+    !/[.?!,;]$/.test(cleaned) &&
+    cleaned.split(/\s+/).length <= 10
   ) {
     return true;
   }

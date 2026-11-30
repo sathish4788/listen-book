@@ -3,8 +3,8 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { GoogleGenAI } from '@google/genai';
-import { KokoroTTS } from 'kokoro-js';
 import type { BassLevel, VoiceOption } from '../types/app.ts';
 
 export interface TTSEngine {
@@ -74,52 +74,96 @@ export function sanitizeSpokenText(raw: string): string {
   return cleaned;
 }
 
+interface WorkerResponse {
+  id: number;
+  ok: boolean;
+  wav?: ArrayBuffer;
+  error?: string;
+}
+
 /**
- * Local unlimited Kokoro-82M ONNX neural TTS engine (zero API quota limits).
- * Serializes synthesis calls to keep CPU latency predictable and fast.
+ * Local unlimited Kokoro-82M ONNX neural TTS engine running in a dedicated
+ * worker thread so Express and Vite HTTP requests are never blocked.
  */
 export class KokoroNodeTTSEngine implements TTSEngine {
   readonly name = 'kokoro-82m-q8';
-  private modelPromise: Promise<KokoroTTS> | null = null;
-  private queue: Promise<void> = Promise.resolve();
+  private worker: Worker | null = null;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    { resolve: (buf: Buffer) => void; reject: (err: Error) => void }
+  >();
 
-  private async getModel(): Promise<KokoroTTS> {
-    if (!this.modelPromise) {
-      this.modelPromise = KokoroTTS.from_pretrained(
-        'onnx-community/Kokoro-82M-v1.0-ONNX',
-        { dtype: 'q8', device: 'cpu' }
-      ).catch((err) => {
-        this.modelPromise = null;
-        throw err;
+  private getWorker(): Worker {
+    if (!this.worker) {
+      const workerUrl = new URL('./kokoroWorker.mjs', import.meta.url);
+      const w = new Worker(workerUrl);
+
+      w.on('message', (msg: WorkerResponse) => {
+        const entry = this.pending.get(msg.id);
+        if (!entry) return;
+        this.pending.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.wav ? Buffer.from(msg.wav) : Buffer.alloc(0));
+        } else {
+          entry.reject(new Error(msg.error || 'Kokoro TTS synthesis failed.'));
+        }
       });
+
+      const failAll = (reason: string) => {
+        if (this.worker === w) {
+          this.worker = null;
+        }
+        for (const [, entry] of this.pending) {
+          entry.reject(new Error(reason));
+        }
+        this.pending.clear();
+      };
+
+      w.on('error', (err) => {
+        failAll(err instanceof Error ? err.message : 'TTS worker error.');
+      });
+      w.on('exit', (code) => {
+        if (code !== 0) {
+          failAll(`TTS worker exited with code ${code}.`);
+        } else if (this.worker === w) {
+          this.worker = null;
+        }
+      });
+
+      this.worker = w;
     }
-    return this.modelPromise;
+    return this.worker;
+  }
+
+  private sendRequest(payload: {
+    type: 'warmUp' | 'synthesize';
+    text?: string;
+    voice?: string;
+  }): Promise<Buffer> {
+    const id = this.nextId++;
+    const worker = this.getWorker();
+    return new Promise<Buffer>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      worker.postMessage({ id, ...payload });
+    });
   }
 
   async warmUp(): Promise<void> {
-    await this.getModel();
+    await this.sendRequest({ type: 'warmUp' });
   }
 
   async synthesizeWav(text: string, voice: VoiceOption): Promise<Buffer> {
-    const run = async (): Promise<Buffer> => {
-      const tts = await this.getModel();
-      const selectedVoice = KOKORO_VOICE_MAP[voice];
-      const audio = await tts.generate(text, { voice: selectedVoice });
-      const wavArrayBuffer = audio.toWav();
-      const buf = Buffer.from(wavArrayBuffer);
-      if (buf.length < 128) {
-        throw new Error('Kokoro TTS returned an empty audio buffer.');
-      }
-      return buf;
-    };
-
-    // Serialize ONNX inference so concurrent requests do not thrash CPU cores
-    const resultPromise = this.queue.then(run, run);
-    this.queue = resultPromise.then(
-      () => undefined,
-      () => undefined
-    );
-    return resultPromise;
+    const selectedVoice = KOKORO_VOICE_MAP[voice];
+    const buf = await this.sendRequest({
+      type: 'synthesize',
+      text,
+      voice: selectedVoice,
+    });
+    if (buf.length < 128) {
+      throw new Error('Kokoro TTS returned an empty audio buffer.');
+    }
+    return buf;
   }
 }
 

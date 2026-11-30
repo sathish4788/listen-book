@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import path from 'node:path';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { chunkSegments } from './src/server/chunker.ts';
@@ -185,12 +186,10 @@ async function startServer() {
   await ttsService.init();
 
   const fastApiBackendUrl = await detectReachableFastApiUrl();
-  if (!fastApiBackendUrl) {
-    ttsService.warmUpInBackground();
-  }
 
   const app = express();
   app.disable('x-powered-by');
+  const httpServer = http.createServer(app);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -200,8 +199,8 @@ async function startServer() {
     });
   });
 
-  // POST /documents — Upload & parse PDF or DOCX
-  app.post('/documents', (req, res) => {
+  // POST /documents (and /api/documents alias) — Upload & parse PDF or DOCX
+  app.post(['/documents', '/api/documents'], (req, res) => {
     if (fastApiBackendUrl) {
       const chunks: Buffer[] = [];
       let total = 0;
@@ -352,8 +351,8 @@ async function startServer() {
     });
   });
 
-  // GET /documents — List parsed documents
-  app.get('/documents', async (_req, res) => {
+  // GET /documents (and /api/documents alias) — List parsed documents
+  app.get(['/documents', '/api/documents'], async (_req, res) => {
     if (fastApiBackendUrl) {
       try {
         const upstream = await fetch(`${fastApiBackendUrl}/documents`);
@@ -384,8 +383,8 @@ async function startServer() {
     }
   });
 
-  // GET /documents/:id — Single document summary
-  app.get('/documents/:id', async (req, res) => {
+  // GET /documents/:id (and /api/documents/:id alias) — Single document summary
+  app.get(['/documents/:id', '/api/documents/:id'], async (req, res) => {
     const docId = req.params.id;
     if (!UUID_RE.test(docId)) {
       res.status(400).json({ detail: 'Invalid document ID format.' });
@@ -417,8 +416,8 @@ async function startServer() {
     }
   });
 
-  // GET /documents/:id/chunks — Retrieve sentence-aligned chunks
-  app.get('/documents/:id/chunks', async (req, res) => {
+  // GET /documents/:id/chunks (and /api/documents/:id/chunks alias) — Retrieve sentence-aligned chunks
+  app.get(['/documents/:id/chunks', '/api/documents/:id/chunks'], async (req, res) => {
     const docId = req.params.id;
     if (!UUID_RE.test(docId)) {
       res.status(400).json({ detail: 'Invalid document ID format.' });
@@ -465,8 +464,8 @@ async function startServer() {
     }
   });
 
-  // DELETE /documents/:id — Delete parsed document
-  app.delete('/documents/:id', async (req, res) => {
+  // DELETE /documents/:id (and /api/documents/:id alias) — Delete parsed document
+  app.delete(['/documents/:id', '/api/documents/:id'], async (req, res) => {
     const docId = req.params.id;
     if (!UUID_RE.test(docId)) {
       res.status(400).json({ detail: 'Invalid document ID format.' });
@@ -499,8 +498,8 @@ async function startServer() {
     }
   });
 
-  // GET /tts/preview?voice=female|male&bass=off|low|medium|high — 5-second narrator preview
-  app.get('/tts/preview', async (req, res) => {
+  // GET /tts/preview (and /api/tts/preview alias) — 5-second narrator preview
+  app.get(['/tts/preview', '/api/tts/preview'], async (req, res) => {
     const voice = parseVoice(req.query.voice);
     const bass = parseBass(req.query.bass);
 
@@ -533,8 +532,8 @@ async function startServer() {
     }
   });
 
-  // GET /tts?doc=<uuid>&chunk=<index>&voice=female|male&bass=off|low|medium|high
-  app.get('/tts', async (req, res) => {
+  // GET /tts (and /api/tts alias)
+  app.get(['/tts', '/api/tts'], async (req, res) => {
     const docId = String(req.query.doc ?? '');
     const chunkIdx = Number.parseInt(String(req.query.chunk ?? '-1'), 10);
     const voice = parseVoice(req.query.voice);
@@ -600,8 +599,8 @@ async function startServer() {
     }
   });
 
-  // POST /tts/speak — Direct text fallback for books persisted in IndexedDB
-  app.post('/tts/speak', express.json({ limit: '16kb' }), async (req, res) => {
+  // POST /tts/speak (and /api/tts/speak alias) — Direct text fallback for books persisted in IndexedDB
+  app.post(['/tts/speak', '/api/tts/speak'], express.json({ limit: '16kb' }), async (req, res) => {
     const body = (req.body ?? {}) as {
       text?: unknown;
       voice?: unknown;
@@ -624,15 +623,98 @@ async function startServer() {
     }
   });
 
+  // Always return JSON for API/upload/TTS errors instead of Express default HTML pages
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    const isApiRoute =
+      req.path.startsWith('/api/') ||
+      req.path.startsWith('/documents') ||
+      req.path.startsWith('/tts');
+    if (!isApiRoute) {
+      next(err);
+      return;
+    }
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Unexpected server error while processing request.';
+    res.status(status).json({ detail: message });
+  });
+
   // Mount Vite middleware in development or static dist/ in production
   if (process.env.NODE_ENV !== 'production') {
+    const disableHmr =
+      process.env.DISABLE_HMR === 'true' ||
+      Boolean(process.env.K_SERVICE) ||
+      Boolean(process.env.APP_URL?.includes('.run.app'));
+
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+        hmr: disableHmr ? false : { server: httpServer },
+        ws: disableHmr ? false : undefined,
+        watch: disableHmr ? null : {},
       },
       appType: 'spa',
     });
+
+    if (disableHmr) {
+      // Vite 8 middlewareMode still injects /@vite/client attempting a WS connection
+      // even when hmr/ws are false. Serve a clean WebSocket-free ESM shim preserving
+      // style injection and all 5 exported symbols.
+      const NO_HMR_VITE_CLIENT = `
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    decline() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export class ErrorOverlay extends HTMLElement {}
+`;
+      app.get('/@vite/client', (_req, res) => {
+        res
+          .status(200)
+          .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+          .setHeader('Cache-Control', 'no-store')
+          .send(NO_HMR_VITE_CLIENT);
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -642,12 +724,18 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
       `ListenBook server running on http://0.0.0.0:${PORT} (engine=${
         fastApiBackendUrl ? 'fastapi-proxy' : 'node-embedded'
       })`
     );
+    if (!fastApiBackendUrl) {
+      // Warm up Kokoro worker thread in the background without blocking startup
+      setTimeout(() => {
+        ttsService.warmUpInBackground();
+      }, 1500);
+    }
   });
 }
 

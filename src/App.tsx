@@ -84,7 +84,7 @@ export default function App() {
   const showMiniPlayer =
     activeScreen !== 'player' &&
     Boolean(activeDocument) &&
-    (player.isPlaying || player.isBuffering);
+    (player.isPlaying || player.isBuffering || player.isBackgroundScanning);
 
   return (
     <>
@@ -108,7 +108,13 @@ export default function App() {
                 {activeDocument.title}
               </p>
               <p className="truncate text-xs text-slate-600 dark:text-slate-400">
-                {player.bookProgressPercent}% read · Tap to return to reader
+                {player.chapterPrep
+                  ? `Preparing ${player.chapterPrep.chapterTitle} (${player.chapterPrep.percent}%) · Tap to view`
+                  : player.isBackgroundScanning
+                  ? `Scanning & saving (${player.scannedPercent}%) · Read ${player.bookProgressPercent}%`
+                  : player.isBuffering
+                  ? 'Reading text & preparing voice…'
+                  : `Read ${player.bookProgressPercent}% · Scanned ${player.scannedPercent}%`}
               </p>
             </button>
             <button
@@ -130,6 +136,10 @@ export default function App() {
           <LibraryScreen
             pwa={pwa}
             documents={documents}
+            voice={preferences.defaultVoice}
+            bass={preferences.defaultBass}
+            activeDocumentId={activeDocumentId}
+            activeScannedCount={player.scannedCount}
             onAddDocument={() => setActiveScreen('upload')}
             onOpenPlayer={(docId) => void openDocument(docId)}
             onDeleteDocument={(docId) => void removeDocument(docId)}

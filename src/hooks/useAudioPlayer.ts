@@ -1,5 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { getPlaybackPosition, savePlaybackPosition } from '../lib/db';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getChapterBoundsForChunk } from '../lib/bookNavigation';
+import {
+  deleteSavedAudioBlob,
+  getPlaybackPosition,
+  getSavedAudioBlob,
+  getScannedChunkIndices,
+  saveAudioBlob,
+  savePlaybackPosition,
+} from '../lib/db';
+import {
+  isDeviceSpeechSupported,
+  speakSentencesOnDevice,
+  stopDeviceSpeech,
+} from '../lib/deviceSpeech';
 import type {
   BassLevel,
   DocumentSummary,
@@ -10,9 +23,22 @@ import type {
 
 export type SleepTimerOption = 'off' | '15' | '30' | '60' | 'chapter';
 
-const PREFETCH_AHEAD = 4;
-const MAX_BLOB_CACHE = 24;
+export interface ChapterPrepStatus {
+  chapterTitle: string;
+  readyCount: number;
+  totalCount: number;
+  percent: number;
+  canStartEarly: boolean;
+}
+
+const PREFETCH_AHEAD = 10;
+const MAX_CHAPTER_PRELOAD = 14;
+const MAX_BLOB_CACHE = 64;
 const LEGACY_CACHE_NAMES = ['listenbook-tts-audio-v1', 'listenbook-tts-audio-v2'];
+
+// Minimal 44-byte silent WAV data URI used to unlock <audio> inside a user gesture on mobile browsers
+const SILENT_UNLOCK_WAV =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 type PitchAudioElement = HTMLAudioElement & {
   preservesPitch?: boolean;
@@ -29,6 +55,16 @@ function applyPitchPreservedSpeed(audio: HTMLAudioElement, speed: PlaybackSpeed)
   el.playbackRate = speed;
 }
 
+class ServerTtsUnavailableError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 0) {
+    super(message);
+    this.name = 'ServerTtsUnavailableError';
+    this.status = status;
+  }
+}
+
 function buildTtsUrl(
   docId: string,
   chunkIndex: number,
@@ -41,17 +77,15 @@ function buildTtsUrl(
     voice,
     bass,
   });
-  return `/tts?${params.toString()}`;
+  return `/api/tts?${params.toString()}`;
 }
 
 function isValidMp3Bytes(buf: ArrayBuffer): boolean {
   if (buf.byteLength < 256) return false;
   const bytes = new Uint8Array(buf, 0, Math.min(buf.byteLength, 16));
-  // Check for ID3v2 header ("ID3")
   if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
     return true;
   }
-  // Check for MPEG audio frame sync (11 set bits: 0xFF followed by 0xE0 mask)
   if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) {
     return true;
   }
@@ -104,17 +138,36 @@ export interface AudioPlayerController {
   audioRef: React.RefObject<HTMLAudioElement | null>;
   isPlaying: boolean;
   isBuffering: boolean;
+  chapterPrep: ChapterPrepStatus | null;
+  statusMessage: string | null;
   currentTime: number;
   duration: number;
   bookProgressPercent: number;
+  scannedCount: number;
+  totalSpeakableCount: number;
+  scannedPercent: number;
+  isBackgroundScanning: boolean;
   error: string | null;
   sleepTimer: SleepTimerOption;
   sleepRemainingSec: number | null;
   togglePlayPause: () => Promise<void>;
   playChunk: (
     chunkIndex: number,
-    options?: { startTimeSec?: number; sentenceIndex?: number; autoPlay?: boolean }
+    options?: {
+      startTimeSec?: number;
+      sentenceIndex?: number;
+      autoPlay?: boolean;
+      prepareFullChapter?: boolean;
+    }
   ) => Promise<void>;
+  prepareAndPlayChapter: (
+    startChunkIndex: number,
+    options?: { startTimeSec?: number; sentenceIndex?: number }
+  ) => Promise<void>;
+  startEarlyFromPrep: () => Promise<void>;
+  cancelPrep: () => void;
+  startBackgroundScan: () => void;
+  pauseBackgroundScan: () => void;
   pause: () => void;
   seekTo: (timeSec: number) => void;
   skipBy: (deltaSec: number) => Promise<void>;
@@ -151,11 +204,28 @@ export function useAudioPlayer({
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [chapterPrep, setChapterPrep] = useState<ChapterPrepStatus | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [sleepTimer, setSleepTimerState] = useState<SleepTimerOption>('off');
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+
+  // Persistent book scanning progress (saved in IndexedDB)
+  const [scannedCount, setScannedCount] = useState(0);
+  const [isBackgroundScanning, setIsBackgroundScanning] = useState(false);
+  const scannedSetRef = useRef<Set<number>>(new Set());
+  const bgScanTokenRef = useRef(0);
+  const isBgScanningRef = useRef(false);
+
+  const speakableIndices = useMemo(() => {
+    const out: number[] = [];
+    for (let i = 0; i < chunks.length; i++) {
+      if (isSpeakable(chunks[i].text)) out.push(i);
+    }
+    return out;
+  }, [chunks]);
 
   // Refs for latest values inside callbacks without stale closures
   const docRef = useRef(activeDocument);
@@ -182,11 +252,109 @@ export function useAudioPlayer({
   const blobCacheRef = useRef<Map<string, string>>(new Map());
   const inflightFetchRef = useRef<Map<string, Promise<string>>>(new Map());
   const loadSeqRef = useRef(0);
+  const prepTargetRef = useRef<{
+    chunkIndex: number;
+    startTimeSec?: number;
+    sentenceIndex?: number;
+  } | null>(null);
+  const audioUnlockedRef = useRef(false);
   const loadedKeyRef = useRef<string>('');
   const loadedBlobUrlRef = useRef<string>('');
   const isSwitchingRef = useRef(false);
   const consecutiveSkipsRef = useRef(0);
   const prevAudioOutputsCountRef = useRef<number | null>(null);
+
+  // Automatic on-device voice fallback when backend TTS is unreachable or returns static HTML
+  const useDeviceSpeechRef = useRef(false);
+  const deviceSpeechStopRef = useRef<(() => void) | null>(null);
+  const deviceTimeRef = useRef(0);
+
+  const stopActiveDeviceSpeech = useCallback(() => {
+    if (deviceSpeechStopRef.current) {
+      deviceSpeechStopRef.current();
+      deviceSpeechStopRef.current = null;
+    } else if (useDeviceSpeechRef.current) {
+      stopDeviceSpeech();
+    }
+  }, []);
+
+  const markChunkScanned = useCallback(
+    (docId: string, chunkIdx: number, targetVoice: VoiceOption, targetBass: BassLevel) => {
+      if (
+        docRef.current?.id !== docId ||
+        voiceRef.current !== targetVoice ||
+        bassRef.current !== targetBass
+      ) {
+        return;
+      }
+      if (!scannedSetRef.current.has(chunkIdx)) {
+        scannedSetRef.current.add(chunkIdx);
+        setScannedCount(scannedSetRef.current.size);
+      }
+    },
+    []
+  );
+
+  // Hydrate saved scanned progress from IndexedDB whenever book, voice, or bass changes
+  useEffect(() => {
+    let cancelled = false;
+    // Stop any previous background scan when switching book/voice/bass
+    bgScanTokenRef.current += 1;
+    isBgScanningRef.current = false;
+    setIsBackgroundScanning(false);
+    scannedSetRef.current = new Set();
+    setScannedCount(0);
+
+    if (!activeDocument || chunks.length === 0) return;
+
+    void getScannedChunkIndices(activeDocument.id, voice, bass).then((indices) => {
+      if (cancelled) return;
+      const validSet = new Set<number>();
+      for (const idx of indices) {
+        if (idx >= 0 && idx < chunks.length && isSpeakable(chunks[idx].text)) {
+          validSet.add(idx);
+        }
+      }
+      scannedSetRef.current = validSet;
+      setScannedCount(validSet.size);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDocument?.id, chunks, voice, bass]);
+
+  // Unlock persistent <audio> inside a user click so delayed chapter playback starts automatically on mobile
+  const unlockAudioElement = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || audioUnlockedRef.current || !audio.paused) return;
+    if (loadedBlobUrlRef.current) {
+      audioUnlockedRef.current = true;
+      return;
+    }
+    try {
+      isSwitchingRef.current = true;
+      audio.src = SILENT_UNLOCK_WAV;
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            audio.pause();
+            audio.currentTime = 0;
+            audioUnlockedRef.current = true;
+            isSwitchingRef.current = false;
+          })
+          .catch(() => {
+            isSwitchingRef.current = false;
+          });
+      } else {
+        audioUnlockedRef.current = true;
+        isSwitchingRef.current = false;
+      }
+    } catch {
+      isSwitchingRef.current = false;
+    }
+  }, []);
 
   const persistPosition = useCallback(
     (chunkIdx: number, timeSec: number) => {
@@ -201,7 +369,22 @@ export function useAudioPlayer({
     [onProgressPersisted]
   );
 
-  // Fetch & validate real MP3 audio bytes; automatically falls back to POST /tts/speak if server doc was cleared
+  const cacheBlobUrlInMemory = useCallback((cacheKey: string, blob: Blob): string => {
+    const objectUrl = URL.createObjectURL(blob);
+    while (blobCacheRef.current.size >= MAX_BLOB_CACHE) {
+      const oldestKey = blobCacheRef.current.keys().next().value;
+      if (!oldestKey) break;
+      const oldestUrl = blobCacheRef.current.get(oldestKey);
+      blobCacheRef.current.delete(oldestKey);
+      if (oldestUrl && oldestUrl !== loadedBlobUrlRef.current) {
+        URL.revokeObjectURL(oldestUrl);
+      }
+    }
+    blobCacheRef.current.set(cacheKey, objectUrl);
+    return objectUrl;
+  }, []);
+
+  // Fetch & validate real MP3 audio bytes; checks RAM -> IndexedDB saved audio -> GET /tts -> POST /tts/speak
   const fetchChunkBlobUrl = useCallback(
     async (
       docId: string,
@@ -219,11 +402,13 @@ export function useAudioPlayer({
         }
         blobCacheRef.current.delete(url);
         await purgeUrlFromBrowserCaches(url);
+        await deleteSavedAudioBlob(docId, chunkIdx, targetVoice, targetBass);
       } else {
         const cached = blobCacheRef.current.get(url);
         if (cached) {
           blobCacheRef.current.delete(url);
           blobCacheRef.current.set(url, cached);
+          markChunkScanned(docId, chunkIdx, targetVoice, targetBass);
           return cached;
         }
       }
@@ -232,13 +417,28 @@ export function useAudioPlayer({
       if (existing) return existing;
 
       const work = (async () => {
+        // 1. Check persistent IndexedDB saved audio first (instant & offline-ready!)
+        if (!bypassCache) {
+          const savedBlob = await getSavedAudioBlob(docId, chunkIdx, targetVoice, targetBass);
+          if (savedBlob) {
+            const buf = await savedBlob.arrayBuffer();
+            if (isValidMp3Bytes(buf)) {
+              const verifiedBlob = new Blob([buf], { type: 'audio/mpeg' });
+              markChunkScanned(docId, chunkIdx, targetVoice, targetBass);
+              return cacheBlobUrlInMemory(url, verifiedBlob);
+            } else {
+              await deleteSavedAudioBlob(docId, chunkIdx, targetVoice, targetBass);
+            }
+          }
+        }
+
+        // 2. Fetch from server (GET /tts, then fallback to POST /tts/speak)
         let lastError: Error | null = null;
         const chunkText = chunksRef.current[chunkIdx]?.text?.trim() ?? '';
 
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            // Try GET /tts first (cached by doc+chunk+voice+bass)
-            let response = await fetch(url, {
+            const response = await fetch(url, {
               cache: bypassCache || attempt > 0 ? 'no-store' : 'default',
             });
 
@@ -250,14 +450,12 @@ export function useAudioPlayer({
               if (isValidMp3Bytes(buf)) {
                 arrayBuffer = buf;
               } else {
-                // Corrupt cached entry — purge and retry fresh
                 await purgeUrlFromBrowserCaches(url);
               }
             }
 
-            // Fallback to POST /tts/speak (e.g. if book is in IndexedDB after a server restart or GET failed)
             if (!arrayBuffer && chunkText && isSpeakable(chunkText)) {
-              const speakRes = await fetch('/tts/speak', {
+              const speakRes = await fetch('/api/tts/speak', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -267,53 +465,69 @@ export function useAudioPlayer({
                 }),
                 cache: 'no-store',
               });
-              const speakType = speakRes.headers.get('content-type') || '';
+              const speakType = (speakRes.headers.get('content-type') || '').toLowerCase();
               if (speakRes.ok && speakType.includes('audio/')) {
                 const buf = await speakRes.arrayBuffer();
                 if (isValidMp3Bytes(buf)) {
                   arrayBuffer = buf;
                 }
               } else {
+                const isNonAudioStaticFallback =
+                  speakRes.ok && !speakType.includes('audio/');
+                const isUnavailableStatus =
+                  speakRes.status === 404 ||
+                  speakRes.status === 405 ||
+                  speakRes.status === 502 ||
+                  speakRes.status === 503 ||
+                  speakRes.status === 504;
+
                 let detail = `Audio unavailable (HTTP ${speakRes.status}).`;
-                try {
-                  const errJson = (await speakRes.json()) as { detail?: string };
-                  if (errJson.detail) detail = errJson.detail;
-                } catch {
-                  // Ignore
+                if (speakType.includes('application/json')) {
+                  try {
+                    const errJson = (await speakRes.json()) as { detail?: string };
+                    if (errJson.detail) detail = errJson.detail;
+                  } catch {
+                    // Ignore
+                  }
+                }
+
+                if (isNonAudioStaticFallback || isUnavailableStatus) {
+                  throw new ServerTtsUnavailableError(detail, speakRes.status);
                 }
                 throw new Error(detail);
               }
             }
 
             if (!arrayBuffer) {
-              throw new Error('Could not retrieve valid audio for this passage.');
+              throw new ServerTtsUnavailableError(
+                'Could not retrieve valid audio for this passage.',
+                0
+              );
             }
 
             const mp3Blob = new Blob([arrayBuffer], { type: 'audio/mpeg' });
-            const objectUrl = URL.createObjectURL(mp3Blob);
+            // Persist permanently to IndexedDB so future sessions & offline listening play instantly
+            await saveAudioBlob(docId, chunkIdx, targetVoice, targetBass, mp3Blob);
+            markChunkScanned(docId, chunkIdx, targetVoice, targetBass);
 
-            // Evict oldest unused Blob URL when cache exceeds budget
-            while (blobCacheRef.current.size >= MAX_BLOB_CACHE) {
-              const oldestKey = blobCacheRef.current.keys().next().value;
-              if (!oldestKey) break;
-              const oldestUrl = blobCacheRef.current.get(oldestKey);
-              blobCacheRef.current.delete(oldestKey);
-              if (oldestUrl && oldestUrl !== loadedBlobUrlRef.current) {
-                URL.revokeObjectURL(oldestUrl);
-              }
-            }
-
-            blobCacheRef.current.set(url, objectUrl);
-            return objectUrl;
+            return cacheBlobUrlInMemory(url, mp3Blob);
           } catch (err) {
-            lastError =
-              err instanceof Error ? err : new Error('Failed to load audio.');
+            if (err instanceof ServerTtsUnavailableError) {
+              // Fail fast on static HTML HTTP 200 or 404/405 so on-device voice takes over instantly
+              if (err.status === 200 || err.status === 404 || err.status === 405) {
+                throw err;
+              }
+              lastError = err;
+            } else {
+              lastError =
+                err instanceof Error ? err : new Error('Failed to load audio.');
+            }
             if (attempt < 2) {
               await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
             }
           }
         }
-        throw lastError ?? new Error('Unable to load audio.');
+        throw lastError ?? new ServerTtsUnavailableError('Unable to load audio.', 0);
       })();
 
       inflightFetchRef.current.set(url, work);
@@ -323,10 +537,80 @@ export function useAudioPlayer({
         inflightFetchRef.current.delete(url);
       }
     },
-    []
+    [cacheBlobUrlInMemory, markChunkScanned]
   );
 
-  // Prefetch next 3 passages sequentially in background (never blocks active playback)
+  // User-controlled free-time background scanner: scans & saves the entire book into IndexedDB
+  const pauseBackgroundScan = useCallback(() => {
+    bgScanTokenRef.current += 1;
+    isBgScanningRef.current = false;
+    setIsBackgroundScanning(false);
+  }, []);
+
+  const startBackgroundScan = useCallback(() => {
+    const doc = docRef.current;
+    const list = chunksRef.current;
+    if (!doc || list.length === 0) return;
+
+    const targetVoice = voiceRef.current;
+    const targetBass = bassRef.current;
+    const token = ++bgScanTokenRef.current;
+    isBgScanningRef.current = true;
+    setIsBackgroundScanning(true);
+
+    void (async () => {
+      // Build scan order: from current reading position to end, then wrap around for earlier passages
+      const startFrom = Math.max(0, Math.min(list.length - 1, chunkIndexRef.current));
+      const ordered: number[] = [];
+      for (let i = startFrom; i < list.length; i++) {
+        if (isSpeakable(list[i].text)) ordered.push(i);
+      }
+      for (let i = 0; i < startFrom; i++) {
+        if (isSpeakable(list[i].text)) ordered.push(i);
+      }
+
+      for (const idx of ordered) {
+        if (token !== bgScanTokenRef.current) return;
+        if (
+          docRef.current?.id !== doc.id ||
+          voiceRef.current !== targetVoice ||
+          bassRef.current !== targetBass
+        ) {
+          return;
+        }
+        if (scannedSetRef.current.has(idx)) continue;
+
+        // Yield politely if active chapter preparation is running so foreground always has priority
+        while (prepTargetRef.current && token === bgScanTokenRef.current) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        if (token !== bgScanTokenRef.current) return;
+
+        try {
+          await fetchChunkBlobUrl(doc.id, idx, targetVoice, targetBass);
+        } catch (scanErr) {
+          if (scanErr instanceof ServerTtsUnavailableError && isDeviceSpeechSupported()) {
+            useDeviceSpeechRef.current = true;
+            if (token === bgScanTokenRef.current) {
+              isBgScanningRef.current = false;
+              setIsBackgroundScanning(false);
+              setStatusMessage('Instant on-device voice ready — tap Play to listen');
+            }
+            return;
+          }
+          // Wait briefly on transient error and keep scanning remaining passages
+          await new Promise((r) => setTimeout(r, 800));
+        }
+      }
+
+      if (token === bgScanTokenRef.current) {
+        isBgScanningRef.current = false;
+        setIsBackgroundScanning(false);
+      }
+    })();
+  }, [fetchChunkBlobUrl]);
+
+  // Prefetch next 10 passages sequentially in background so even chapter boundaries stay gapless
   const prefetchAhead = useCallback(
     (docId: string, fromIdx: number, targetVoice: VoiceOption, targetBass: BassLevel) => {
       const startedSeq = loadSeqRef.current;
@@ -337,6 +621,8 @@ export function useAudioPlayer({
           if (startedSeq !== loadSeqRef.current) return;
           if (!isSpeakable(list[i].text)) continue;
           scheduled += 1;
+          const url = buildTtsUrl(docId, i, targetVoice, targetBass);
+          if (blobCacheRef.current.has(url)) continue;
           try {
             await fetchChunkBlobUrl(docId, i, targetVoice, targetBass);
           } catch {
@@ -348,7 +634,7 @@ export function useAudioPlayer({
     [fetchChunkBlobUrl]
   );
 
-  // Load a verified Blob URL into the single persistent <audio> element cleanly (zero race conditions)
+  // Load a verified Blob URL into the single persistent <audio> element cleanly
   const loadAudioSource = useCallback(
     (audio: HTMLAudioElement, blobUrl: string, seq: number): Promise<number> => {
       return new Promise<number>((resolve, reject) => {
@@ -410,8 +696,124 @@ export function useAudioPlayer({
     []
   );
 
-  // Core playback runner: reads seamlessly top-to-bottom and auto-recovers from any bad passage
-  const playChunk = useCallback(
+  // Seamless on-device voice playback (used automatically when server TTS is unavailable or on static previews)
+  const playChunkOnDevice = useCallback(
+    (
+      chunkIdx: number,
+      options: {
+        sentenceIndex?: number;
+        autoPlay?: boolean;
+      } = {}
+    ) => {
+      const doc = docRef.current;
+      const list = chunksRef.current;
+      if (!doc || list.length === 0) return;
+
+      let targetIdx = Math.max(0, Math.min(list.length - 1, chunkIdx));
+      while (targetIdx < list.length && !isSpeakable(list[targetIdx].text)) {
+        targetIdx += 1;
+      }
+      if (targetIdx >= list.length) {
+        stopActiveDeviceSpeech();
+        setIsPlaying(false);
+        setIsBuffering(false);
+        setStatusMessage(null);
+        return;
+      }
+
+      const targetChunk = list[targetIdx];
+      const startSentence = Math.max(
+        0,
+        Math.min(Math.max(0, targetChunk.sentences.length - 1), options.sentenceIndex ?? 0)
+      );
+      const autoPlay = options.autoPlay ?? true;
+      const seq = ++loadSeqRef.current;
+
+      useDeviceSpeechRef.current = true;
+      stopActiveDeviceSpeech();
+      if (audioRef.current && !audioRef.current.paused) {
+        isSwitchingRef.current = true;
+        audioRef.current.pause();
+        isSwitchingRef.current = false;
+      }
+
+      const estDur = Math.max(1, targetChunk.estimatedDurationSec || 12);
+      const startFrac = sentenceFractionForIndex(targetChunk, startSentence);
+      const startSec = Math.round(startFrac * estDur * 10) / 10;
+      deviceTimeRef.current = startSec;
+
+      onSelectPosition(targetIdx, startSentence);
+      setError(null);
+      setChapterPrep(null);
+      prepTargetRef.current = null;
+      setIsBuffering(false);
+      setDuration(estDur);
+      setCurrentTime(startSec);
+
+      if (!autoPlay) {
+        setIsPlaying(false);
+        setStatusMessage(null);
+        return;
+      }
+
+      setIsPlaying(true);
+      setStatusMessage('Reading aloud');
+      persistPosition(targetIdx, startSec);
+
+      deviceSpeechStopRef.current = speakSentencesOnDevice({
+        sentences: targetChunk.sentences,
+        fallbackText: targetChunk.text,
+        startSentenceIndex: startSentence,
+        voice: voiceRef.current,
+        speed: speedRef.current,
+        onSentenceStart: (sIdx) => {
+          if (seq !== loadSeqRef.current) return;
+          const frac = sentenceFractionForIndex(targetChunk, sIdx);
+          const sec = Math.round(frac * estDur * 10) / 10;
+          deviceTimeRef.current = sec;
+          setCurrentTime(sec);
+          onSelectPosition(targetIdx, sIdx);
+        },
+        onEnd: () => {
+          if (seq !== loadSeqRef.current) return;
+          deviceSpeechStopRef.current = null;
+          const nextIdx = targetIdx + 1;
+          const latestList = chunksRef.current;
+          if (nextIdx >= latestList.length) {
+            setIsPlaying(false);
+            setStatusMessage(null);
+            persistPosition(targetIdx, 0);
+            return;
+          }
+
+          const crossedChapter =
+            latestList[nextIdx].chapterIndex !== latestList[targetIdx]?.chapterIndex;
+          if (sleepTimerRef.current === 'chapter' && crossedChapter) {
+            setSleepTimerState('off');
+            setSleepRemainingSec(null);
+            setIsPlaying(false);
+            setStatusMessage(null);
+            onSelectPosition(nextIdx, 0);
+            persistPosition(nextIdx, 0);
+            return;
+          }
+
+          playChunkOnDevice(nextIdx, { sentenceIndex: 0, autoPlay: true });
+        },
+        onError: (msg) => {
+          if (seq !== loadSeqRef.current) return;
+          deviceSpeechStopRef.current = null;
+          setIsPlaying(false);
+          setStatusMessage(null);
+          setError(msg);
+        },
+      });
+    },
+    [onSelectPosition, persistPosition, stopActiveDeviceSpeech]
+  );
+
+  // Direct passage playback runner (instant when passage is in RAM or saved in IndexedDB)
+  const playSingleChunk = useCallback(
     async (
       chunkIdx: number,
       options: {
@@ -425,7 +827,16 @@ export function useAudioPlayer({
       const audio = audioRef.current;
       if (!doc || !audio || list.length === 0) return;
 
-      // Skip past any non-speakable passages automatically
+      if (useDeviceSpeechRef.current && isDeviceSpeechSupported()) {
+        playChunkOnDevice(chunkIdx, {
+          sentenceIndex: options.sentenceIndex ?? 0,
+          autoPlay: options.autoPlay ?? true,
+        });
+        return;
+      }
+
+      stopActiveDeviceSpeech();
+
       let targetIdx = Math.max(0, Math.min(list.length - 1, chunkIdx));
       while (targetIdx < list.length && !isSpeakable(list[targetIdx].text)) {
         targetIdx += 1;
@@ -433,6 +844,7 @@ export function useAudioPlayer({
       if (targetIdx >= list.length) {
         setIsPlaying(false);
         setIsBuffering(false);
+        setStatusMessage(null);
         return;
       }
 
@@ -441,10 +853,19 @@ export function useAudioPlayer({
       const targetBass = bassRef.current;
       const autoPlay = options.autoPlay ?? true;
       const seq = ++loadSeqRef.current;
+      const cacheKey = buildTtsUrl(doc.id, targetIdx, targetVoice, targetBass);
+      const alreadyLocal =
+        blobCacheRef.current.has(cacheKey) || scannedSetRef.current.has(targetIdx);
 
       onSelectPosition(targetIdx, options.sentenceIndex ?? 0);
       setError(null);
-      setIsBuffering(true);
+      setChapterPrep(null);
+      prepTargetRef.current = null;
+
+      if (!alreadyLocal) {
+        setIsBuffering(true);
+        setStatusMessage('Preparing voice for this section…');
+      }
 
       const attemptLoad = async (bypassCache: boolean): Promise<number> => {
         const blobUrl = await fetchChunkBlobUrl(
@@ -456,7 +877,6 @@ export function useAudioPlayer({
         );
         if (seq !== loadSeqRef.current) throw new Error('superseded');
 
-        const cacheKey = buildTtsUrl(doc.id, targetIdx, targetVoice, targetBass);
         if (
           !bypassCache &&
           loadedKeyRef.current === cacheKey &&
@@ -478,7 +898,7 @@ export function useAudioPlayer({
           dur = await attemptLoad(false);
         } catch (firstErr) {
           if (firstErr instanceof Error && firstErr.message === 'superseded') return;
-          // Retry once bypassing all caches in case a stale/partial audio entry was cached
+          if (firstErr instanceof ServerTtsUnavailableError) throw firstErr;
           dur = await attemptLoad(true);
         }
 
@@ -499,8 +919,21 @@ export function useAudioPlayer({
         applyPitchPreservedSpeed(audio, speedRef.current);
 
         if (autoPlay) {
-          await audio.play();
-          setIsPlaying(true);
+          try {
+            await audio.play();
+            setIsPlaying(true);
+            setStatusMessage('Reading aloud');
+          } catch (playErr) {
+            if (playErr instanceof DOMException && playErr.name === 'NotAllowedError') {
+              setIsPlaying(false);
+              setIsBuffering(false);
+              setStatusMessage('Chapter is ready — tap Play to start reading.');
+              return;
+            }
+            throw playErr;
+          }
+        } else {
+          setStatusMessage(null);
         }
 
         setIsBuffering(false);
@@ -510,42 +943,279 @@ export function useAudioPlayer({
         if (seq !== loadSeqRef.current) return;
         if (err instanceof Error && err.message === 'superseded') return;
 
-        // If reading continuously, smoothly skip past an unplayable passage so reading never stops
+        // Seamlessly fall back to instant on-device narration when server audio is unavailable
+        if (err instanceof ServerTtsUnavailableError && isDeviceSpeechSupported()) {
+          playChunkOnDevice(targetIdx, {
+            sentenceIndex: options.sentenceIndex ?? 0,
+            autoPlay,
+          });
+          return;
+        }
+
         if (autoPlay && targetIdx < list.length - 1 && consecutiveSkipsRef.current < 3) {
           consecutiveSkipsRef.current += 1;
-          void playChunk(targetIdx + 1, { startTimeSec: 0, autoPlay: true });
+          void playSingleChunk(targetIdx + 1, { startTimeSec: 0, autoPlay: true });
           return;
         }
 
         setIsBuffering(false);
         setIsPlaying(false);
+        setStatusMessage(null);
         const msg =
           err instanceof Error && err.message !== 'decode_failed' && err.message !== 'timeout'
             ? err.message
-            : 'Playback paused due to a connection hiccup. Tap Play to continue.';
+            : 'Playback paused briefly. Tap Resume to continue.';
         setError(msg);
       }
     },
-    [fetchChunkBlobUrl, loadAudioSource, onSelectPosition, persistPosition, prefetchAhead]
+    [
+      fetchChunkBlobUrl,
+      loadAudioSource,
+      onSelectPosition,
+      persistPosition,
+      playChunkOnDevice,
+      prefetchAhead,
+      stopActiveDeviceSpeech,
+    ]
   );
 
+  // Prepare an entire chapter (or up to MAX_CHAPTER_PRELOAD continuous sections) into IndexedDB + RAM
+  // with clear live progress before playing nonstop without any breaks
+  const prepareAndPlayChapter = useCallback(
+    async (
+      startChunkIndex: number,
+      options: { startTimeSec?: number; sentenceIndex?: number } = {}
+    ) => {
+      const doc = docRef.current;
+      const list = chunksRef.current;
+      const audio = audioRef.current;
+      if (!doc || !audio || list.length === 0) return;
+
+      if (useDeviceSpeechRef.current && isDeviceSpeechSupported()) {
+        playChunkOnDevice(startChunkIndex, {
+          sentenceIndex: options.sentenceIndex ?? 0,
+          autoPlay: true,
+        });
+        return;
+      }
+
+      unlockAudioElement();
+
+      let targetIdx = Math.max(0, Math.min(list.length - 1, startChunkIndex));
+      while (targetIdx < list.length && !isSpeakable(list[targetIdx].text)) {
+        targetIdx += 1;
+      }
+      if (targetIdx >= list.length) return;
+
+      const targetVoice = voiceRef.current;
+      const targetBass = bassRef.current;
+      const bounds = getChapterBoundsForChunk(list, targetIdx, doc.chapters);
+      const batchEnd = Math.min(bounds.endChunkIndex, targetIdx + MAX_CHAPTER_PRELOAD - 1);
+
+      const chapterIndices: number[] = [];
+      for (let i = targetIdx; i <= batchEnd; i++) {
+        if (isSpeakable(list[i].text)) {
+          chapterIndices.push(i);
+        }
+      }
+      if (chapterIndices.length === 0) return;
+
+      // Count how many sections of this chapter are ALREADY ready (in RAM or saved in IndexedDB)
+      let alreadyReady = 0;
+      for (const idx of chapterIndices) {
+        const key = buildTtsUrl(doc.id, idx, targetVoice, targetBass);
+        if (blobCacheRef.current.has(key) || scannedSetRef.current.has(idx)) {
+          alreadyReady += 1;
+        }
+      }
+
+      // If the entire chapter batch is already scanned & saved, start playing INSTANTLY!
+      if (alreadyReady === chapterIndices.length) {
+        await playSingleChunk(targetIdx, {
+          startTimeSec: options.startTimeSec,
+          sentenceIndex: options.sentenceIndex,
+          autoPlay: true,
+        });
+        return;
+      }
+
+      // Otherwise, scan & save the remaining sections of the chapter while showing unmistakable progress
+      const seq = ++loadSeqRef.current;
+      audio.pause();
+      setIsPlaying(false);
+      setError(null);
+      setIsBuffering(true);
+      onSelectPosition(targetIdx, options.sentenceIndex ?? 0);
+      prepTargetRef.current = {
+        chunkIndex: targetIdx,
+        startTimeSec: options.startTimeSec,
+        sentenceIndex: options.sentenceIndex,
+      };
+
+      const displayChapter = bounds.title || 'this chapter';
+      const totalCount = chapterIndices.length;
+      let readyCount = alreadyReady;
+
+      setStatusMessage(`Scanning & preparing ${displayChapter}…`);
+      setChapterPrep({
+        chapterTitle: displayChapter,
+        readyCount,
+        totalCount,
+        percent: Math.round((readyCount / totalCount) * 100),
+        canStartEarly: readyCount >= 2,
+      });
+
+      for (const idx of chapterIndices) {
+        if (seq !== loadSeqRef.current) return;
+        const key = buildTtsUrl(doc.id, idx, targetVoice, targetBass);
+        if (blobCacheRef.current.has(key) || scannedSetRef.current.has(idx)) {
+          continue;
+        }
+
+        try {
+          await fetchChunkBlobUrl(doc.id, idx, targetVoice, targetBass);
+          if (seq !== loadSeqRef.current) return;
+          readyCount += 1;
+          setChapterPrep({
+            chapterTitle: displayChapter,
+            readyCount,
+            totalCount,
+            percent: Math.round((readyCount / totalCount) * 100),
+            canStartEarly: readyCount >= 2,
+          });
+        } catch (err) {
+          if (seq !== loadSeqRef.current) return;
+          if (err instanceof ServerTtsUnavailableError && isDeviceSpeechSupported()) {
+            setChapterPrep(null);
+            setIsBuffering(false);
+            prepTargetRef.current = null;
+            playChunkOnDevice(targetIdx, {
+              sentenceIndex: options.sentenceIndex ?? 0,
+              autoPlay: true,
+            });
+            return;
+          }
+          if (idx === targetIdx) {
+            setChapterPrep(null);
+            setIsBuffering(false);
+            setStatusMessage(null);
+            prepTargetRef.current = null;
+            setError(
+              err instanceof Error
+                ? err.message
+                : 'Unable to prepare this chapter right now. Tap Resume to retry.'
+            );
+            return;
+          }
+        }
+      }
+
+      if (seq !== loadSeqRef.current) return;
+      setChapterPrep(null);
+      prepTargetRef.current = null;
+
+      await playSingleChunk(targetIdx, {
+        startTimeSec: options.startTimeSec,
+        sentenceIndex: options.sentenceIndex,
+        autoPlay: true,
+      });
+    },
+    [
+      fetchChunkBlobUrl,
+      onSelectPosition,
+      playChunkOnDevice,
+      playSingleChunk,
+      unlockAudioElement,
+    ]
+  );
+
+  // Unified playChunk entry point
+  const playChunk = useCallback(
+    async (
+      chunkIdx: number,
+      options: {
+        startTimeSec?: number;
+        sentenceIndex?: number;
+        autoPlay?: boolean;
+        prepareFullChapter?: boolean;
+      } = {}
+    ) => {
+      if (options.prepareFullChapter && (options.autoPlay ?? true)) {
+        await prepareAndPlayChapter(chunkIdx, {
+          startTimeSec: options.startTimeSec,
+          sentenceIndex: options.sentenceIndex,
+        });
+        return;
+      }
+      if (options.autoPlay ?? true) {
+        unlockAudioElement();
+      }
+      await playSingleChunk(chunkIdx, options);
+    },
+    [playSingleChunk, prepareAndPlayChapter, unlockAudioElement]
+  );
+
+  const startEarlyFromPrep = useCallback(async () => {
+    const pending = prepTargetRef.current;
+    if (!pending) return;
+    unlockAudioElement();
+    await playSingleChunk(pending.chunkIndex, {
+      startTimeSec: pending.startTimeSec,
+      sentenceIndex: pending.sentenceIndex,
+      autoPlay: true,
+    });
+  }, [playSingleChunk, unlockAudioElement]);
+
+  const cancelPrep = useCallback(() => {
+    loadSeqRef.current += 1;
+    prepTargetRef.current = null;
+    setChapterPrep(null);
+    setIsBuffering(false);
+    setStatusMessage(null);
+  }, []);
+
   const pause = useCallback(() => {
+    if (prepTargetRef.current) {
+      cancelPrep();
+    }
+    loadSeqRef.current += 1;
+    stopActiveDeviceSpeech();
     const audio = audioRef.current;
-    if (!audio) return;
-    audio.pause();
+    if (audio && !audio.paused) {
+      audio.pause();
+    }
     setIsPlaying(false);
-    persistPosition(chunkIndexRef.current, audio.currentTime);
-  }, [persistPosition]);
+    setStatusMessage(null);
+    const savedSec = useDeviceSpeechRef.current
+      ? deviceTimeRef.current
+      : audio?.currentTime || 0;
+    persistPosition(chunkIndexRef.current, savedSec);
+  }, [cancelPrep, persistPosition, stopActiveDeviceSpeech]);
 
   const togglePlayPause = useCallback(async () => {
     const audio = audioRef.current;
     const doc = docRef.current;
     if (!audio || !doc || chunksRef.current.length === 0) return;
 
-    if (!audio.paused) {
+    if (prepTargetRef.current) {
+      cancelPrep();
+      return;
+    }
+
+    if (!audio.paused || isPlayingRef.current) {
       pause();
       return;
     }
+
+    if (useDeviceSpeechRef.current && isDeviceSpeechSupported()) {
+      playChunkOnDevice(chunkIndexRef.current, {
+        sentenceIndex: sentenceIndexRef.current,
+        autoPlay: true,
+      });
+      return;
+    }
+
+    unlockAudioElement();
 
     const expectedKey = buildTtsUrl(
       doc.id,
@@ -565,10 +1235,11 @@ export function useAudioPlayer({
       try {
         await audio.play();
         setIsPlaying(true);
+        setStatusMessage('Reading aloud');
         prefetchAhead(doc.id, chunkIndexRef.current, voiceRef.current, bassRef.current);
         return;
       } catch {
-        // Fall through to fresh load
+        // Fall through to chapter preparation
       }
     }
 
@@ -580,12 +1251,18 @@ export function useAudioPlayer({
       }
     }
 
-    await playChunk(chunkIndexRef.current, {
+    await prepareAndPlayChapter(chunkIndexRef.current, {
       startTimeSec: resumeSec,
       sentenceIndex: resumeSec === undefined ? sentenceIndexRef.current : undefined,
-      autoPlay: true,
     });
-  }, [pause, playChunk, prefetchAhead]);
+  }, [
+    cancelPrep,
+    pause,
+    playChunkOnDevice,
+    prefetchAhead,
+    prepareAndPlayChapter,
+    unlockAudioElement,
+  ]);
 
   const seekTo = useCallback(
     (timeSec: number) => {
@@ -606,6 +1283,36 @@ export function useAudioPlayer({
 
   const skipBy = useCallback(
     async (deltaSec: number) => {
+      if (useDeviceSpeechRef.current && isDeviceSpeechSupported()) {
+        const list = chunksRef.current;
+        const curChunk = list[chunkIndexRef.current];
+        const sentenceCount = curChunk?.sentences.length ?? 1;
+        if (deltaSec < 0) {
+          if (sentenceIndexRef.current > 0) {
+            playChunkOnDevice(chunkIndexRef.current, {
+              sentenceIndex: sentenceIndexRef.current - 1,
+              autoPlay: isPlayingRef.current,
+            });
+          } else if (chunkIndexRef.current > 0) {
+            playChunkOnDevice(chunkIndexRef.current - 1, {
+              sentenceIndex: 0,
+              autoPlay: isPlayingRef.current,
+            });
+          }
+        } else if (sentenceIndexRef.current < sentenceCount - 1) {
+          playChunkOnDevice(chunkIndexRef.current, {
+            sentenceIndex: sentenceIndexRef.current + 1,
+            autoPlay: isPlayingRef.current,
+          });
+        } else if (chunkIndexRef.current < list.length - 1) {
+          playChunkOnDevice(chunkIndexRef.current + 1, {
+            sentenceIndex: 0,
+            autoPlay: isPlayingRef.current,
+          });
+        }
+        return;
+      }
+
       const audio = audioRef.current;
       if (!audio) return;
 
@@ -614,7 +1321,7 @@ export function useAudioPlayer({
       const target = cur + deltaSec;
 
       if (target < 0 && chunkIndexRef.current > 0) {
-        await playChunk(chunkIndexRef.current - 1, {
+        await playSingleChunk(chunkIndexRef.current - 1, {
           startTimeSec: 0,
           autoPlay: isPlayingRef.current,
         });
@@ -622,7 +1329,7 @@ export function useAudioPlayer({
       }
 
       if (dur > 0 && target >= dur && chunkIndexRef.current < chunksRef.current.length - 1) {
-        await playChunk(chunkIndexRef.current + 1, {
+        await playSingleChunk(chunkIndexRef.current + 1, {
           startTimeSec: 0,
           autoPlay: isPlayingRef.current,
         });
@@ -631,7 +1338,7 @@ export function useAudioPlayer({
 
       seekTo(Math.max(0, Math.min(dur || target, target)));
     },
-    [playChunk, seekTo]
+    [playChunkOnDevice, playSingleChunk, seekTo]
   );
 
   const prevChunk = useCallback(async () => {
@@ -639,19 +1346,19 @@ export function useAudioPlayer({
       seekTo(0);
       return;
     }
-    await playChunk(chunkIndexRef.current - 1, {
+    await playSingleChunk(chunkIndexRef.current - 1, {
       startTimeSec: 0,
       autoPlay: isPlayingRef.current,
     });
-  }, [playChunk, seekTo]);
+  }, [playSingleChunk, seekTo]);
 
   const nextChunk = useCallback(async () => {
     if (chunkIndexRef.current >= chunksRef.current.length - 1) return;
-    await playChunk(chunkIndexRef.current + 1, {
+    await playSingleChunk(chunkIndexRef.current + 1, {
       startTimeSec: 0,
       autoPlay: isPlayingRef.current,
     });
-  }, [playChunk]);
+  }, [playSingleChunk]);
 
   const setSleepTimer = useCallback((option: SleepTimerOption) => {
     setSleepTimerState(option);
@@ -664,11 +1371,11 @@ export function useAudioPlayer({
 
   const retryCurrentChunk = useCallback(async () => {
     consecutiveSkipsRef.current = 0;
-    await playChunk(chunkIndexRef.current, {
+    useDeviceSpeechRef.current = false;
+    await prepareAndPlayChapter(chunkIndexRef.current, {
       sentenceIndex: sentenceIndexRef.current,
-      autoPlay: true,
     });
-  }, [playChunk]);
+  }, [prepareAndPlayChapter]);
 
   // Reset player cleanly when opening a different book
   const prevDocIdRef = useRef<string | null>(null);
@@ -677,9 +1384,13 @@ export function useAudioPlayer({
     if (prevDocIdRef.current !== nextId) {
       prevDocIdRef.current = nextId;
       loadSeqRef.current += 1;
+      stopActiveDeviceSpeech();
+      prepTargetRef.current = null;
       loadedKeyRef.current = '';
       loadedBlobUrlRef.current = '';
       consecutiveSkipsRef.current = 0;
+      setChapterPrep(null);
+      setStatusMessage(null);
       setError(null);
       setCurrentTime(0);
       setDuration(0);
@@ -693,14 +1404,24 @@ export function useAudioPlayer({
       }
       setIsPlaying(false);
     }
-  }, [activeDocument?.id]);
+  }, [activeDocument?.id, stopActiveDeviceSpeech]);
 
-  // Apply pitch-preserved speed immediately
+  // Apply pitch-preserved speed immediately (including active on-device voice playback)
+  const prevSpeedRef = useRef<PlaybackSpeed>(speed);
   useEffect(() => {
     if (audioRef.current) {
       applyPitchPreservedSpeed(audioRef.current, speed);
     }
-  }, [speed]);
+    if (prevSpeedRef.current !== speed) {
+      prevSpeedRef.current = speed;
+      if (useDeviceSpeechRef.current && isPlayingRef.current && isDeviceSpeechSupported()) {
+        playChunkOnDevice(chunkIndexRef.current, {
+          sentenceIndex: sentenceIndexRef.current,
+          autoPlay: true,
+        });
+      }
+    }
+  }, [speed, playChunkOnDevice]);
 
   // Seamless voice or bass switch at the exact same sentence
   const prevVoiceBassRef = useRef<{ voice: VoiceOption; bass: BassLevel }>({
@@ -712,17 +1433,29 @@ export function useAudioPlayer({
     if (prev.voice === voice && prev.bass === bass) return;
     prevVoiceBassRef.current = { voice, bass };
 
-    if (!docRef.current || chunksRef.current.length === 0 || !loadedKeyRef.current) {
+    if (!docRef.current || chunksRef.current.length === 0) return;
+    if (useDeviceSpeechRef.current && isPlayingRef.current && isDeviceSpeechSupported()) {
+      playChunkOnDevice(chunkIndexRef.current, {
+        sentenceIndex: sentenceIndexRef.current,
+        autoPlay: true,
+      });
       return;
     }
+    if (!loadedKeyRef.current && !prepTargetRef.current) return;
 
-    const wasPlaying = isPlayingRef.current;
+    const wasPlaying = isPlayingRef.current || Boolean(prepTargetRef.current);
     const currentSentence = sentenceIndexRef.current;
-    void playChunk(chunkIndexRef.current, {
-      sentenceIndex: currentSentence,
-      autoPlay: wasPlaying,
-    });
-  }, [voice, bass, playChunk]);
+    if (wasPlaying) {
+      void prepareAndPlayChapter(chunkIndexRef.current, {
+        sentenceIndex: currentSentence,
+      });
+    } else {
+      void playSingleChunk(chunkIndexRef.current, {
+        sentenceIndex: currentSentence,
+        autoPlay: false,
+      });
+    }
+  }, [voice, bass, playChunkOnDevice, playSingleChunk, prepareAndPlayChapter]);
 
   // Bind persistent <audio> events
   useEffect(() => {
@@ -730,8 +1463,10 @@ export function useAudioPlayer({
     if (!audio) return;
 
     const handlePlay = () => {
+      if (isSwitchingRef.current) return;
       applyPitchPreservedSpeed(audio, speedRef.current);
       setIsPlaying(true);
+      setStatusMessage('Reading aloud');
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'playing';
       }
@@ -740,6 +1475,9 @@ export function useAudioPlayer({
     const handlePause = () => {
       if (isSwitchingRef.current) return;
       setIsPlaying(false);
+      if (!prepTargetRef.current) {
+        setStatusMessage(null);
+      }
       persistPosition(chunkIndexRef.current, audio.currentTime);
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'paused';
@@ -747,6 +1485,7 @@ export function useAudioPlayer({
     };
 
     const handleTimeUpdate = () => {
+      if (isSwitchingRef.current) return;
       const t = audio.currentTime || 0;
       const d = Number.isFinite(audio.duration) ? audio.duration : 0;
       setCurrentTime(t);
@@ -777,38 +1516,48 @@ export function useAudioPlayer({
     };
 
     const handleEnded = () => {
+      if (isSwitchingRef.current) return;
       const currentIdx = chunkIndexRef.current;
       const list = chunksRef.current;
       const nextIdx = currentIdx + 1;
 
       if (nextIdx >= list.length) {
         setIsPlaying(false);
+        setStatusMessage(null);
         persistPosition(currentIdx, 0);
         return;
       }
 
-      if (
-        sleepTimerRef.current === 'chapter' &&
-        list[nextIdx].chapterIndex !== list[currentIdx]?.chapterIndex
-      ) {
+      const crossedChapter = list[nextIdx].chapterIndex !== list[currentIdx]?.chapterIndex;
+
+      if (sleepTimerRef.current === 'chapter' && crossedChapter) {
         setSleepTimerState('off');
         setSleepRemainingSec(null);
         setIsPlaying(false);
+        setStatusMessage(null);
         onSelectPosition(nextIdx, 0);
         persistPosition(nextIdx, 0);
         return;
       }
 
-      void playChunk(nextIdx, { startTimeSec: 0, autoPlay: true });
+      const doc = docRef.current;
+      if (crossedChapter && doc) {
+        const nextKey = buildTtsUrl(doc.id, nextIdx, voiceRef.current, bassRef.current);
+        if (!blobCacheRef.current.has(nextKey) && !scannedSetRef.current.has(nextIdx)) {
+          void prepareAndPlayChapter(nextIdx, { startTimeSec: 0 });
+          return;
+        }
+      }
+
+      void playSingleChunk(nextIdx, { startTimeSec: 0, autoPlay: true });
     };
 
     const handleError = () => {
-      // Ignore expected aborts during source swaps or empty resets
       if (isSwitchingRef.current || !audio.getAttribute('src')) return;
       if (audio.error?.code === MediaError.MEDIA_ERR_ABORTED) return;
-      // Attempt silent recovery via fresh fetch on next play
       setIsPlaying(false);
       setIsBuffering(false);
+      setStatusMessage(null);
     };
 
     audio.addEventListener('play', handlePlay);
@@ -824,7 +1573,7 @@ export function useAudioPlayer({
       audio.removeEventListener('ended', handleEnded);
       audio.removeEventListener('error', handleError);
     };
-  }, [onSelectPosition, persistPosition, playChunk]);
+  }, [onSelectPosition, persistPosition, playSingleChunk, prepareAndPlayChapter]);
 
   // 5-second automatic IndexedDB resume save
   useEffect(() => {
@@ -983,16 +1732,18 @@ export function useAudioPlayer({
     };
   }, [pause]);
 
-  // Cleanup Blob URLs on unmount
+  // Cleanup Blob URLs and active device speech on unmount
   useEffect(() => {
     const cache = blobCacheRef.current;
     return () => {
+      bgScanTokenRef.current += 1;
+      stopActiveDeviceSpeech();
       for (const blobUrl of cache.values()) {
         URL.revokeObjectURL(blobUrl);
       }
       cache.clear();
     };
-  }, []);
+  }, [stopActiveDeviceSpeech]);
 
   const chunkFraction = duration > 0 ? Math.min(1, currentTime / duration) : 0;
   const bookProgressPercent =
@@ -1000,18 +1751,35 @@ export function useAudioPlayer({
       ? Math.min(100, Math.round(((activeChunkIndex + chunkFraction) / chunks.length) * 100))
       : 0;
 
+  const totalSpeakableCount = speakableIndices.length;
+  const scannedPercent =
+    totalSpeakableCount > 0
+      ? Math.min(100, Math.round((scannedCount / totalSpeakableCount) * 100))
+      : 0;
+
   return {
     audioRef,
     isPlaying,
     isBuffering,
+    chapterPrep,
+    statusMessage,
     currentTime,
     duration,
     bookProgressPercent,
+    scannedCount,
+    totalSpeakableCount,
+    scannedPercent,
+    isBackgroundScanning,
     error,
     sleepTimer,
     sleepRemainingSec,
     togglePlayPause,
     playChunk,
+    prepareAndPlayChapter,
+    startEarlyFromPrep,
+    cancelPrep,
+    startBackgroundScan,
+    pauseBackgroundScan,
     pause,
     seekTo,
     skipBy,

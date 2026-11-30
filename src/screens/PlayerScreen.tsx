@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -11,7 +11,16 @@ import {
   RefreshCw,
   ChevronDown,
   ChevronUp,
+  SkipForward,
+  BookOpen,
+  X,
+  DownloadCloud,
+  CheckCircle2,
 } from 'lucide-react';
+import {
+  findStoryStartTarget,
+  getNavigableChapters,
+} from '../lib/bookNavigation';
 import type {
   AudioPlayerController,
   SleepTimerOption,
@@ -74,16 +83,44 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
 }) => {
   const activeSentenceRef = useRef<HTMLButtonElement | null>(null);
   const [showAudioOptions, setShowAudioOptions] = useState(false);
+  const [showChapters, setShowChapters] = useState(false);
 
-  const currentChunk = chunks[activeChunkIndex] ?? null;
   const hasDoc = Boolean(activeDocument && chunks.length > 0);
-  const hasMultipleChapters = Boolean(
-    activeDocument?.chapters && activeDocument.chapters.length > 1
+
+  const navChapters = useMemo(
+    () => getNavigableChapters(chunks, activeDocument?.chapters),
+    [chunks, activeDocument?.chapters]
   );
 
-  // Gently keep the currently spoken sentence visible as the book reads top to bottom
+  const storyStart = useMemo(
+    () => findStoryStartTarget(chunks, activeDocument?.chapters),
+    [chunks, activeDocument?.chapters]
+  );
+
+  const activeNavChapter = useMemo(
+    () =>
+      navChapters.find(
+        (ch) =>
+          activeChunkIndex >= ch.startChunkIndex &&
+          activeChunkIndex <= ch.endChunkIndex
+      ) ?? null,
+    [navChapters, activeChunkIndex]
+  );
+
+  const showSkipIndexBanner = Boolean(
+    storyStart &&
+      storyStart.chunkIndex > 0 &&
+      activeChunkIndex < storyStart.chunkIndex
+  );
+
+  const hasMultipleChapters = navChapters.length > 1;
+
+  // Keep the active sentence scrolled smoothly into view when playing or jumping chapters
+  const prevChunkRef = useRef<number>(activeChunkIndex);
   useEffect(() => {
-    if (player.isPlaying && activeSentenceRef.current) {
+    const chunkChanged = prevChunkRef.current !== activeChunkIndex;
+    prevChunkRef.current = activeChunkIndex;
+    if ((player.isPlaying || chunkChanged) && activeSentenceRef.current) {
       activeSentenceRef.current.scrollIntoView({
         behavior: 'smooth',
         block: 'center',
@@ -120,7 +157,6 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [hasDoc, player]);
 
-  // Empty state: simple prompt to upload a book
   if (!activeDocument && !loadingChunks) {
     return (
       <div className="mx-auto max-w-xl py-12 text-center">
@@ -143,67 +179,125 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6">
+    <div className="mx-auto max-w-3xl space-y-5">
       {/* Simple Book Header */}
       <header className="space-y-3 border-b border-slate-200 pb-4 dark:border-slate-800">
         <div className="flex items-baseline justify-between gap-4">
-          <h1 className="truncate text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
-            {activeDocument?.title}
-          </h1>
+          <div className="min-w-0">
+            <h1 className="truncate text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
+              {activeDocument?.title}
+            </h1>
+            {activeNavChapter && (
+              <p className="mt-0.5 truncate text-sm font-medium text-amber-800 dark:text-amber-300">
+                {activeNavChapter.title}
+              </p>
+            )}
+          </div>
           <span className="font-mono-nums text-sm font-medium text-slate-500 shrink-0 dark:text-slate-400">
             {player.bookProgressPercent}%
           </span>
         </div>
 
-        {/* Clean Reading Progress Bar */}
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+        {/* Compact Dual-Layer Progress Bar: Scanned (Emerald) + Read (Amber) */}
+        <div className="space-y-2">
           <div
-            className="h-full rounded-full bg-amber-600 transition-all duration-300 dark:bg-amber-500"
-            style={{ width: `${player.bookProgressPercent}%` }}
-          />
+            className="relative h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"
+            role="progressbar"
+            aria-label={`Read ${player.bookProgressPercent} percent, scanned and saved ${player.scannedPercent} percent`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={player.bookProgressPercent}
+          >
+            {/* Scanned & Saved Layer */}
+            <div
+              className="absolute inset-y-0 left-0 rounded-full bg-emerald-400/80 transition-all duration-300 dark:bg-emerald-500/50"
+              style={{ width: `${player.scannedPercent}%` }}
+            />
+            {/* Read Progress Layer */}
+            <div
+              className="absolute inset-y-0 left-0 rounded-full bg-amber-600 transition-all duration-300 dark:bg-amber-500"
+              style={{ width: `${player.bookProgressPercent}%` }}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-3.5 text-slate-600 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-amber-600 dark:bg-amber-500" aria-hidden="true" />
+                <span>
+                  Read <strong className="font-mono-nums text-slate-900 dark:text-slate-100">{player.bookProgressPercent}%</strong>
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-emerald-500 dark:bg-emerald-400" aria-hidden="true" />
+                <span>
+                  Scanned <strong className="font-mono-nums text-slate-900 dark:text-slate-100">{player.scannedPercent}%</strong>
+                </span>
+              </span>
+            </div>
+
+            {hasDoc && (
+              player.scannedPercent >= 100 ? (
+                <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Saved for instant listening</span>
+                </span>
+              ) : player.isBackgroundScanning ? (
+                <button
+                  type="button"
+                  onClick={player.pauseBackgroundScan}
+                  data-testid="toggle-background-scan"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+                  <span>Scanning &amp; saving… Pause</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={player.startBackgroundScan}
+                  data-testid="toggle-background-scan"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50/70 hover:text-emerald-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-emerald-500/40 dark:hover:bg-emerald-950/30 dark:hover:text-emerald-200"
+                >
+                  <DownloadCloud className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Scan &amp; save ahead</span>
+                </button>
+              )
+            )}
+          </div>
         </div>
 
-        {/* Optional Chapter Switcher (only shown if book has multiple chapters) */}
-        {hasMultipleChapters && activeDocument?.chapters && (
-          <div
-            className="flex items-center gap-2 overflow-x-auto pt-1"
-            role="navigation"
-            aria-label="Chapters"
-          >
-            {activeDocument.chapters.map((ch) => {
-              const active = currentChunk?.chapterIndex === ch.index;
-              return (
-                <button
-                  key={ch.index}
-                  type="button"
-                  onClick={() =>
-                    void player.playChunk(ch.startChunkIndex, {
-                      sentenceIndex: 0,
-                      autoPlay: true,
-                    })
-                  }
-                  className={`min-h-[40px] shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    active
-                      ? 'bg-amber-100 text-amber-950 dark:bg-amber-500/20 dark:text-amber-200'
-                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {ch.title}
-                </button>
-              );
-            })}
+        {/* One-Tap Skip Index / Contents Banner -> Start at Prologue or Chapter 1 */}
+        {showSkipIndexBanner && storyStart && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 dark:border-amber-500/30 dark:bg-amber-950/30">
+            <p className="text-sm text-slate-800 dark:text-slate-200">
+              Currently on cover or index pages.
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                void player.prepareAndPlayChapter(storyStart.chunkIndex, {
+                  sentenceIndex: 0,
+                })
+              }
+              data-testid="skip-index-button"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-amber-700 whitespace-nowrap dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+            >
+              <SkipForward className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Skip Index · Start {storyStart.label}</span>
+            </button>
           </div>
         )}
       </header>
 
-      {/* Simple Controls Dock (Sticky near top or directly accessible above/with text) */}
+      {/* Sticky Simple Controls & Live Scanning/Preparation Dock */}
       <section
         aria-label="Playback controls"
         className="sticky top-[57px] z-20 rounded-2xl border border-slate-200/90 bg-white/95 p-4 shadow-sm backdrop-blur-md md:top-[65px] dark:border-slate-800/90 dark:bg-[#131C2E]/95"
       >
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center justify-between gap-2 sm:gap-3">
           {/* Primary Simple Transport: -15s | Play/Pause | +15s */}
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-3">
             <button
               type="button"
               disabled={!hasDoc}
@@ -221,7 +315,9 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
               onClick={() => void player.togglePlayPause()}
               data-testid="player-play-pause"
               aria-label={
-                player.isBuffering
+                player.chapterPrep
+                  ? 'Cancel chapter preparation'
+                  : player.isBuffering
                   ? 'Preparing audio'
                   : player.isPlaying
                   ? 'Pause'
@@ -250,8 +346,24 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
             </button>
           </div>
 
-          {/* Quick Speed Cycle + Audio Options Toggle */}
-          <div className="flex items-center gap-2">
+          {/* Right-side Quick Controls: Chapters + Speed + Sound */}
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {hasMultipleChapters && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowChapters((v) => !v);
+                  setShowAudioOptions(false);
+                }}
+                aria-expanded={showChapters}
+                aria-label="Jump to chapter"
+                className="inline-flex min-h-[48px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <BookOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Chapters</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -259,17 +371,20 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
                 onSpeedChange(SPEEDS[(idx + 1) % SPEEDS.length]);
               }}
               aria-label={`Playback speed ${speed}x, tap to change`}
-              className="min-h-[48px] min-w-[52px] rounded-xl bg-slate-100 px-3 font-mono-nums text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+              className="min-h-[48px] min-w-[48px] rounded-xl bg-slate-100 px-2.5 font-mono-nums text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
             >
               {speed}x
             </button>
 
             <button
               type="button"
-              onClick={() => setShowAudioOptions((v) => !v)}
+              onClick={() => {
+                setShowAudioOptions((v) => !v);
+                setShowChapters(false);
+              }}
               aria-expanded={showAudioOptions}
               aria-label="Audio options"
-              className="inline-flex min-h-[48px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex min-h-[48px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <SlidersHorizontal className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">Sound</span>
@@ -281,6 +396,142 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Crystal-Clear Chapter Scanning & Preparation Banner (Prevents Breaks Between Sentences) */}
+        {player.chapterPrep && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="chapter-prep-banner"
+            className="mt-3.5 space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 dark:border-amber-500/30 dark:bg-amber-950/35"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="flex items-center gap-2 text-sm font-semibold text-slate-950 dark:text-white">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  <span className="truncate">
+                    Scanning &amp; preparing {player.chapterPrep.chapterTitle}…
+                  </span>
+                </p>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                  Reading the chapter ahead so it plays smoothly without breaks (
+                  <span className="font-mono-nums">
+                    {player.chapterPrep.readyCount} of {player.chapterPrep.totalCount}
+                  </span>{' '}
+                  ready)
+                </p>
+              </div>
+              <span className="font-mono-nums text-xs font-semibold text-amber-800 shrink-0 dark:text-amber-300">
+                {player.chapterPrep.percent}%
+              </span>
+            </div>
+
+            <div className="h-2 w-full overflow-hidden rounded-full bg-amber-200/80 dark:bg-slate-800">
+              <div
+                className="h-full rounded-full bg-amber-600 transition-all duration-300 dark:bg-amber-400"
+                style={{ width: `${Math.max(8, player.chapterPrep.percent)}%` }}
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-0.5">
+              {player.chapterPrep.canStartEarly && (
+                <button
+                  type="button"
+                  onClick={() => void player.startEarlyFromPrep()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Start listening now</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={player.cancelPrep}
+                className="inline-flex min-h-[40px] items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-amber-100/80 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Cancel</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Clear Active Status Line (Always reassures the user when reading or briefly buffering) */}
+        {!player.chapterPrep && (player.isBuffering || player.statusMessage) && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-3 flex items-center gap-2 border-t border-slate-100 pt-2.5 text-xs font-medium text-slate-600 dark:border-slate-800 dark:text-slate-300"
+          >
+            {player.isBuffering ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                <span>{player.statusMessage || 'Reading text & preparing voice…'}</span>
+              </>
+            ) : player.isPlaying ? (
+              <>
+                <span className="inline-block h-2 w-2 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
+                <span>Reading aloud · Tap any sentence below to jump there</span>
+              </>
+            ) : (
+              <span>{player.statusMessage}</span>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible Chapters Drawer (Skip Index / Jump Straight to Prologue or Any Chapter) */}
+        {showChapters && hasMultipleChapters && (
+          <div className="mt-4 border-t border-slate-200 pt-4 dark:border-slate-800">
+            <div className="mb-2.5 flex items-center justify-between">
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                Jump to Chapter
+              </p>
+              {storyStart && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowChapters(false);
+                    void player.prepareAndPlayChapter(storyStart.chunkIndex, {
+                      sentenceIndex: 0,
+                    });
+                  }}
+                  className="text-xs font-semibold text-amber-700 hover:underline dark:text-amber-400"
+                >
+                  Skip to {storyStart.label}
+                </button>
+              )}
+            </div>
+            <div className="max-h-60 space-y-1 overflow-y-auto pr-1">
+              {navChapters.map((ch) => {
+                const isCurrent = activeNavChapter?.index === ch.index;
+                return (
+                  <button
+                    key={`${ch.index}-${ch.startChunkIndex}`}
+                    type="button"
+                    onClick={() => {
+                      setShowChapters(false);
+                      void player.prepareAndPlayChapter(ch.startChunkIndex, {
+                        sentenceIndex: 0,
+                      });
+                    }}
+                    className={`flex min-h-[44px] w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-left text-sm transition-colors ${
+                      isCurrent
+                        ? 'bg-amber-100 font-semibold text-amber-950 dark:bg-amber-500/20 dark:text-amber-200'
+                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="truncate">{ch.title}</span>
+                    {ch.isFrontMatter && (
+                      <span className="shrink-0 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                        Front matter
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Collapsible Voice / Speed / Bass / Sleep Controls */}
         {showAudioOptions && (
@@ -450,9 +701,8 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
                           ref={isCurrent ? activeSentenceRef : null}
                           type="button"
                           onClick={() =>
-                            void player.playChunk(chunk.index, {
+                            void player.prepareAndPlayChapter(chunk.index, {
                               sentenceIndex: sentence.index,
-                              autoPlay: true,
                             })
                           }
                           className={`mr-1 inline rounded-md px-1 py-0.5 text-left transition-colors ${

@@ -7,6 +7,7 @@ import {
   saveDocumentWithChunks,
   saveStoredPreferences,
 } from '../lib/db';
+import { findStoryStartTarget } from '../lib/bookNavigation';
 import {
   deleteRemoteDocument,
   fetchAllDocumentChunks,
@@ -67,7 +68,11 @@ interface AppState {
   setDefaultBass: (bass: BassLevel) => void;
   setTheme: (theme: ThemePreference) => void;
   hydrateApp: () => Promise<void>;
-  addParsedDocument: (summary: DocumentSummary, chunks: TextChunk[]) => Promise<void>;
+  addParsedDocument: (
+    summary: DocumentSummary,
+    chunks: TextChunk[],
+    options?: { skipFrontMatter?: boolean }
+  ) => Promise<void>;
   openDocument: (docId: string) => Promise<void>;
   removeDocument: (docId: string) => Promise<void>;
   setActiveSelection: (chunkIndex: number, sentenceIndex?: number) => void;
@@ -167,14 +172,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  addParsedDocument: async (summary, chunks) => {
-    await saveDocumentWithChunks(summary, chunks);
-    const prev = get().documents.filter((d) => d.id !== summary.id);
+  addParsedDocument: async (summary, chunks, options = { skipFrontMatter: true }) => {
+    let startIdx = summary.lastChunkIndex || 0;
+    if ((options.skipFrontMatter ?? true) && startIdx === 0) {
+      const target = findStoryStartTarget(chunks, summary.chapters);
+      if (target && target.chunkIndex > 0) {
+        startIdx = target.chunkIndex;
+      }
+    }
+    const updatedSummary: DocumentSummary = {
+      ...summary,
+      lastChunkIndex: startIdx,
+    };
+    await saveDocumentWithChunks(updatedSummary, chunks);
+    const prev = get().documents.filter((d) => d.id !== updatedSummary.id);
     set({
-      documents: [summary, ...prev],
-      activeDocumentId: summary.id,
+      documents: [updatedSummary, ...prev],
+      activeDocumentId: updatedSummary.id,
       activeChunks: chunks,
-      activeChunkIndex: summary.lastChunkIndex || 0,
+      activeChunkIndex: startIdx,
       activeSentenceIndex: 0,
     });
   },

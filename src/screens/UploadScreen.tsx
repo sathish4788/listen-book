@@ -10,7 +10,13 @@ import {
   ArrowRight,
   Loader2,
 } from 'lucide-react';
-import { fetchAllDocumentChunks, uploadDocumentWithProgress } from '../lib/api';
+import {
+  fetchAllDocumentChunks,
+  ServerParserUnavailableError,
+  uploadDocumentWithProgress,
+} from '../lib/api';
+import { parseDocumentInBrowser } from '../lib/clientDocumentParser';
+import { isDeviceSpeechSupported, previewVoiceOnDevice } from '../lib/deviceSpeech';
 import type {
   BassLevel,
   DocumentSummary,
@@ -25,7 +31,11 @@ interface UploadScreenProps {
   selectedVoice: VoiceOption;
   selectedBass: BassLevel;
   onVoiceChange: (voice: VoiceOption) => void;
-  onDocumentParsed: (summary: DocumentSummary, chunks: TextChunk[]) => Promise<void>;
+  onDocumentParsed: (
+    summary: DocumentSummary,
+    chunks: TextChunk[],
+    options?: { skipFrontMatter?: boolean }
+  ) => Promise<void>;
   onOpenPlayer: () => void;
 }
 
@@ -66,12 +76,17 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [skipFrontMatter, setSkipFrontMatter] = useState(true);
 
   useEffect(() => {
     return () => {
       if (previewAudioRef.current) {
         previewAudioRef.current.pause();
         previewAudioRef.current = null;
+      }
+      if (stopDevicePreviewRef.current) {
+        stopDevicePreviewRef.current();
+        stopDevicePreviewRef.current = null;
       }
     };
   }, []);
@@ -80,8 +95,12 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
   useEffect(() => {
     if (previewAudioRef.current) {
       previewAudioRef.current.pause();
-      setPreviewPlaying(false);
     }
+    if (stopDevicePreviewRef.current) {
+      stopDevicePreviewRef.current();
+      stopDevicePreviewRef.current = null;
+    }
+    setPreviewPlaying(false);
   }, [selectedVoice]);
 
   const validateAndSelect = (file: File | undefined) => {
@@ -127,18 +146,40 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
     setProgressStage('Uploading document…');
 
     try {
-      const summary = await uploadDocumentWithProgress(selectedFile, ({ phase, percent }) => {
-        setProgressPercent(percent);
-        setProgressStage(
-          phase === 'uploading'
-            ? `Uploading ${selectedFile.name}…`
-            : 'Preparing your book for reading…'
-        );
-      });
+      let summary: DocumentSummary;
+      let chunks: TextChunk[];
 
-      setProgressStage('Opening your book…');
-      const chunks = await fetchAllDocumentChunks(summary.id);
-      await onDocumentParsed(summary, chunks);
+      try {
+        summary = await uploadDocumentWithProgress(selectedFile, ({ phase, percent }) => {
+          setProgressPercent(percent);
+          setProgressStage(
+            phase === 'uploading'
+              ? `Uploading ${selectedFile.name}…`
+              : 'Preparing your book for reading…'
+          );
+        });
+
+        setProgressStage('Scanning chapters & preparing your book…');
+        chunks = await fetchAllDocumentChunks(summary.id);
+      } catch (uploadErr) {
+        if (uploadErr instanceof ServerParserUnavailableError) {
+          setProgressPercent(12);
+          setProgressStage('Scanning book directly on your device…');
+          const localResult = await parseDocumentInBrowser(
+            selectedFile,
+            (pct, stage) => {
+              setProgressPercent(pct);
+              setProgressStage(stage);
+            }
+          );
+          summary = localResult.summary;
+          chunks = localResult.chunks;
+        } else {
+          throw uploadErr;
+        }
+      }
+
+      await onDocumentParsed(summary, chunks, { skipFrontMatter });
 
       setParsedResult(summary);
       setSelectedFile(null);
@@ -154,49 +195,71 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
     }
   };
 
-  const handlePreviewVoice = async () => {
-    setPreviewError(null);
-    if (previewPlaying && previewAudioRef.current) {
+  const stopDevicePreviewRef = useRef<(() => void) | null>(null);
+
+  const stopPreviewNow = () => {
+    if (previewAudioRef.current) {
       previewAudioRef.current.pause();
       previewAudioRef.current.currentTime = 0;
-      setPreviewPlaying(false);
+    }
+    if (stopDevicePreviewRef.current) {
+      stopDevicePreviewRef.current();
+      stopDevicePreviewRef.current = null;
+    }
+    setPreviewPlaying(false);
+  };
+
+  const handlePreviewVoice = async () => {
+    setPreviewError(null);
+    if (previewPlaying) {
+      stopPreviewNow();
       return;
     }
 
     setPreviewLoading(true);
     try {
-      const url = `/tts/preview?voice=${encodeURIComponent(selectedVoice)}&bass=${encodeURIComponent(selectedBass)}`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        let detail = `Preview unavailable (HTTP ${res.status}).`;
-        try {
-          const json = (await res.json()) as { detail?: string };
-          if (json.detail) detail = json.detail;
-        } catch {
-          // Ignore
+      const url = `/api/tts/preview?voice=${encodeURIComponent(selectedVoice)}&bass=${encodeURIComponent(selectedBass)}`;
+      let audioBlob: Blob | null = null;
+      try {
+        const res = await fetch(url);
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && contentType.includes('audio/')) {
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength >= 256) {
+            audioBlob = new Blob([buf], { type: 'audio/mpeg' });
+          }
         }
-        throw new Error(detail);
+      } catch {
+        // Fall through to on-device voice preview
       }
 
-      const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
+      if (audioBlob) {
+        const objUrl = URL.createObjectURL(audioBlob);
+        if (previewAudioRef.current) {
+          previewAudioRef.current.pause();
+        }
+        const audio = new Audio(objUrl);
+        previewAudioRef.current = audio;
 
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
+        audio.addEventListener('ended', () => {
+          setPreviewPlaying(false);
+          URL.revokeObjectURL(objUrl);
+        });
+        audio.addEventListener('pause', () => {
+          setPreviewPlaying(false);
+        });
+
+        await audio.play();
+        setPreviewPlaying(true);
+      } else if (isDeviceSpeechSupported()) {
+        setPreviewPlaying(true);
+        stopDevicePreviewRef.current = previewVoiceOnDevice(selectedVoice, () => {
+          stopDevicePreviewRef.current = null;
+          setPreviewPlaying(false);
+        });
+      } else {
+        throw new Error('Voice preview is currently unavailable on this browser.');
       }
-      const audio = new Audio(objUrl);
-      previewAudioRef.current = audio;
-
-      audio.addEventListener('ended', () => {
-        setPreviewPlaying(false);
-        URL.revokeObjectURL(objUrl);
-      });
-      audio.addEventListener('pause', () => {
-        setPreviewPlaying(false);
-      });
-
-      await audio.play();
-      setPreviewPlaying(true);
     } catch (err) {
       setPreviewError(
         err instanceof Error ? err.message : 'Unable to play voice preview.'
@@ -308,6 +371,16 @@ export const UploadScreen: React.FC<UploadScreenProps> = ({
                     <X className="h-5 w-5" aria-hidden="true" />
                   </button>
                 </div>
+
+                <label className="flex min-h-[44px] cursor-pointer items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={skipFrontMatter}
+                    onChange={(e) => setSkipFrontMatter(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 accent-amber-600"
+                  />
+                  <span>Skip index &amp; contents — start at Prologue or Chapter 1</span>
+                </label>
 
                 <button
                   type="button"

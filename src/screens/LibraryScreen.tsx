@@ -1,12 +1,17 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { BookOpen, Plus, Headphones, FileText, ShieldCheck, Trash2 } from 'lucide-react';
 import { InstallBanner } from '../components/InstallBanner';
+import { getScannedCountsMap } from '../lib/db';
 import type { PWAInstallState } from '../hooks/usePWAInstall';
-import type { DocumentSummary } from '../types/app';
+import type { BassLevel, DocumentSummary, VoiceOption } from '../types/app';
 
 interface LibraryScreenProps {
   pwa: PWAInstallState;
   documents: DocumentSummary[];
+  voice: VoiceOption;
+  bass: BassLevel;
+  activeDocumentId: string | null;
+  activeScannedCount: number;
   onAddDocument: () => void;
   onOpenPlayer: (docId: string) => void;
   onDeleteDocument: (docId: string) => void;
@@ -23,10 +28,31 @@ function formatDuration(sec: number): string {
 export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   pwa,
   documents,
+  voice,
+  bass,
+  activeDocumentId,
+  activeScannedCount,
   onAddDocument,
   onOpenPlayer,
   onDeleteDocument,
 }) => {
+  const [scannedCounts, setScannedCounts] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    const ids = documents.map((d) => d.id);
+    if (ids.length === 0) {
+      setScannedCounts({});
+      return;
+    }
+    void getScannedCountsMap(ids, voice, bass).then((map) => {
+      if (!cancelled) setScannedCounts(map);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [documents, voice, bass, activeScannedCount]);
+
   return (
     <div className="space-y-8">
       {/* Install UX Banner or Already Installed Badge */}
@@ -131,9 +157,17 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {documents.map((doc) => {
-            const pct =
+            const readPct =
               doc.chunkCount > 0
                 ? Math.min(100, Math.round((doc.lastChunkIndex / doc.chunkCount) * 100))
+                : 0;
+            const savedCount =
+              doc.id === activeDocumentId
+                ? Math.max(activeScannedCount, scannedCounts[doc.id] ?? 0)
+                : scannedCounts[doc.id] ?? 0;
+            const scannedPct =
+              doc.chunkCount > 0
+                ? Math.min(100, Math.round((savedCount / doc.chunkCount) * 100))
                 : 0;
             const hasStarted = doc.lastChunkIndex > 0 || doc.lastPositionSec > 0;
             return (
@@ -163,14 +197,24 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
                 <div className="mt-5 space-y-3">
                   <div>
-                    <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400">
-                      <span>Reading progress</span>
-                      <span className="font-mono-nums">{pct}%</span>
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-1.5 w-1.5 rounded-full bg-amber-600 dark:bg-amber-500" aria-hidden="true" />
+                        <span>Read <strong className="font-mono-nums text-slate-900 dark:text-slate-100">{readPct}%</strong></span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" aria-hidden="true" />
+                        <span>Scanned <strong className="font-mono-nums text-slate-900 dark:text-slate-100">{scannedPct}%</strong></span>
+                      </span>
                     </div>
-                    <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                    <div className="relative mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
-                        className="h-full rounded-full bg-amber-600 dark:bg-amber-500"
-                        style={{ width: `${pct}%` }}
+                        className="absolute inset-y-0 left-0 rounded-full bg-emerald-400/80 dark:bg-emerald-500/50"
+                        style={{ width: `${scannedPct}%` }}
+                      />
+                      <div
+                        className="absolute inset-y-0 left-0 rounded-full bg-amber-600 dark:bg-amber-500"
+                        style={{ width: `${readPct}%` }}
                       />
                     </div>
                   </div>

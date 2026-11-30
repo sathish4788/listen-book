@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ListenBook Logo">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="35%" r="70%">
+      <stop offset="0%" stop-color="#1E293B" />
+      <stop offset="100%" stop-color="#0B1120" />
+    </radialGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <!-- Acoustic soundwaves above open book -->
+  <path d="M 196 176 A 76 76 0 0 1 316 176" fill="none" stroke="url(#gold)" stroke-width="22" stroke-linecap="round" />
+  <path d="M 224 214 A 42 42 0 0 1 288 214" fill="none" stroke="url(#gold)" stroke-width="22" stroke-linecap="round" />
+  <circle cx="256" cy="244" r="14" fill="#FBBF24" />
+  <!-- Open book pages -->
+  <path d="M 118 272 C 164 252, 214 256, 246 286 L 246 382 C 212 356, 162 354, 118 372 Z" fill="#F8FAFC" />
+  <path d="M 394 272 C 348 252, 298 256, 266 286 L 266 382 C 300 356, 350 354, 394 372 Z" fill="#E2E8F0" />
+  <!-- Book spine accent -->
+  <rect x="249" y="282" width="14" height="104" rx="7" fill="url(#gold)" />
+</svg>

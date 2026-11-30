@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0B1120" />
+    <title>Offline — ListenBook</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        background-color: #f8fafc;
+        color: #0f172a;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background-color: #0b1120;
+          color: #f8fafc;
+        }
+        .card {
+          background-color: #131c2e;
+          border-color: #1e293b;
+        }
+        .muted {
+          color: #94a3b8;
+        }
+      }
+      .card {
+        width: 100%;
+        max-width: 420px;
+        padding: 32px 24px;
+        border-radius: 20px;
+        background-color: #ffffff;
+        border: 1px solid #e2e8f0;
+        text-align: center;
+      }
+      .icon {
+        width: 64px;
+        height: 64px;
+        margin: 0 auto 20px;
+        display: block;
+      }
+      h1 {
+        margin: 0 0 12px;
+        font-size: 1.5rem;
+        line-height: 1.25;
+        font-weight: 700;
+      }
+      .muted {
+        margin: 0 0 24px;
+        font-size: 0.95rem;
+        line-height: 1.6;
+        color: #475569;
+      }
+      button {
+        min-height: 48px;
+        padding: 12px 24px;
+        border: none;
+        border-radius: 12px;
+        background-color: #d97706;
+        color: #ffffff;
+        font-size: 0.95rem;
+        font-weight: 600;
+        cursor: pointer;
+        width: 100%;
+      }
+      button:hover {
+        background-color: #b45309;
+      }
+      button:focus-visible {
+        outline: 3px solid #f59e0b;
+        outline-offset: 2px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card" role="main">
+      <img src="/icon.svg" alt="ListenBook" class="icon" />
+      <h1>You are currently offline</h1>
+      <p class="muted">
+        ListenBook cannot reach the server right now. Reconnect to upload new
+        documents or fetch uncached audio chapters, or retry below to return to
+        your cached library.
+      </p>
+      <button type="button" onclick="window.location.href='/'">
+        Try Again
+      </button>
+    </main>
+  </body>
+</html>

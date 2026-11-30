@@ -1,0 +1,8 @@
+{
+  "name": "ListenBook",
+  "description": "Mobile-first Progressive Web App that reads PDF and Word (.docx) documents aloud with warm studio sound, lock-screen playback, and offline resume.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

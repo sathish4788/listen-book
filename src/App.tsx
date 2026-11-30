@@ -4,6 +4,7 @@ import { registerSW } from 'virtual:pwa-register';
 import { AppShell } from './components/AppShell';
 import { OfflineBanner } from './components/OfflineBanner';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
+import { useBookMp3Export } from './hooks/useBookMp3Export';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { LibraryScreen } from './screens/LibraryScreen';
 import { UploadScreen } from './screens/UploadScreen';
@@ -37,6 +38,7 @@ export default function App() {
   const pwa = usePWAInstall();
   const [needRefresh, setNeedRefresh] = useState(false);
   const [updateSW, setUpdateSW] = useState<((reloadPage?: boolean) => Promise<void>) | null>(null);
+  const [openExportPanelSignal, setOpenExportPanelSignal] = useState(0);
 
   const activeDocument =
     documents.find((d) => d.id === activeDocumentId) ?? null;
@@ -53,6 +55,8 @@ export default function App() {
     onSelectPosition: setActiveSelection,
     onProgressPersisted: updateDocumentProgress,
   });
+
+  const mp3Export = useBookMp3Export();
 
   useEffect(() => {
     void hydrateApp();
@@ -81,10 +85,21 @@ export default function App() {
     setUpdateSW(() => update);
   }, []);
 
+  const isExportActive = Boolean(
+    mp3Export.exportState &&
+      (mp3Export.exportState.status === 'starting' ||
+        mp3Export.exportState.status === 'synthesizing' ||
+        mp3Export.exportState.status === 'merging' ||
+        mp3Export.exportState.status === 'ready')
+  );
+
   const showMiniPlayer =
     activeScreen !== 'player' &&
     Boolean(activeDocument) &&
-    (player.isPlaying || player.isBuffering || player.isBackgroundScanning);
+    (player.isPlaying ||
+      player.isBuffering ||
+      player.isBackgroundScanning ||
+      isExportActive);
 
   return (
     <>
@@ -108,7 +123,14 @@ export default function App() {
                 {activeDocument.title}
               </p>
               <p className="truncate text-xs text-slate-600 dark:text-slate-400">
-                {player.chapterPrep
+                {mp3Export.exportState &&
+                (mp3Export.exportState.status === 'starting' ||
+                  mp3Export.exportState.status === 'synthesizing' ||
+                  mp3Export.exportState.status === 'merging')
+                  ? `Converting full book to MP3 (${mp3Export.exportState.percent}%) · Tap to view`
+                  : mp3Export.exportState?.status === 'ready'
+                  ? 'Full book .mp3 ready to download · Tap to save'
+                  : player.chapterPrep
                   ? `Preparing ${player.chapterPrep.chapterTitle} (${player.chapterPrep.percent}%) · Tap to view`
                   : player.isBackgroundScanning
                   ? `Scanning & saving (${player.scannedPercent}%) · Read ${player.bookProgressPercent}%`
@@ -142,6 +164,11 @@ export default function App() {
             activeScannedCount={player.scannedCount}
             onAddDocument={() => setActiveScreen('upload')}
             onOpenPlayer={(docId) => void openDocument(docId)}
+            onOpenMp3Export={(docId) => {
+              void openDocument(docId).then(() => {
+                setOpenExportPanelSignal((n) => n + 1);
+              });
+            }}
             onDeleteDocument={(docId) => void removeDocument(docId)}
           />
         )}
@@ -167,6 +194,8 @@ export default function App() {
             speed={preferences.defaultSpeed}
             bass={preferences.defaultBass}
             player={player}
+            mp3Export={mp3Export}
+            openExportPanelSignal={openExportPanelSignal}
             onVoiceChange={setDefaultVoice}
             onSpeedChange={setDefaultSpeed}
             onBassChange={setDefaultBass}

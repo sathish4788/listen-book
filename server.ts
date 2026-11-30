@@ -8,6 +8,7 @@ import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { chunkSegments } from './src/server/chunker.ts';
 import { parseDocxBuffer, parsePdfBuffer } from './src/server/documentParser.ts';
+import { BookMp3ExportManager } from './src/server/mp3Exporter.ts';
 import { CachedTTSService, PREVIEW_TEXT } from './src/server/ttsService.ts';
 import type {
   BassLevel,
@@ -31,6 +32,10 @@ const DATA_DIR = sanitizeDir(process.env.LISTENBOOK_DATA_DIR, '.data/documents')
 const TTS_CACHE_DIR = sanitizeDir(
   process.env.LISTENBOOK_TTS_CACHE_DIR,
   '.data/tts-cache'
+);
+const EXPORT_DIR = sanitizeDir(
+  process.env.LISTENBOOK_EXPORT_DIR,
+  '.data/exports'
 );
 
 const UUID_RE =
@@ -184,6 +189,8 @@ async function startServer() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const ttsService = new CachedTTSService(TTS_CACHE_DIR);
   await ttsService.init();
+  const mp3Exporter = new BookMp3ExportManager(EXPORT_DIR, ttsService);
+  await mp3Exporter.init();
 
   const fastApiBackendUrl = await detectReachableFastApiUrl();
 
@@ -623,12 +630,104 @@ async function startServer() {
     }
   });
 
-  // Always return JSON for API/upload/TTS errors instead of Express default HTML pages
+  // POST /api/export/mp3 — Start full-book MP3 conversion job
+  app.post(
+    ['/api/export/mp3', '/export/mp3'],
+    express.json({ limit: '4mb' }),
+    (req, res) => {
+      const body = (req.body ?? {}) as {
+        title?: unknown;
+        author?: unknown;
+        voice?: unknown;
+        bass?: unknown;
+        chunks?: unknown;
+      };
+      if (!Array.isArray(body.chunks) || body.chunks.length === 0) {
+        res.status(400).json({ detail: 'Book passages are required to create an MP3 file.' });
+        return;
+      }
+      const chunks = body.chunks.map((c) => (typeof c === 'string' ? c : ''));
+      const title = typeof body.title === 'string' ? body.title : 'ListenBook Audiobook';
+      const author = typeof body.author === 'string' ? body.author : 'ListenBook';
+      const voice = parseVoice(body.voice);
+      const bass = parseBass(body.bass);
+
+      try {
+        const snapshot = mp3Exporter.startExport({
+          title,
+          author,
+          voice,
+          bass,
+          chunks,
+        });
+        res.status(202).json(snapshot);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to start MP3 export.';
+        res.status(400).json({ detail: msg });
+      }
+    }
+  );
+
+  // GET /api/export/mp3/:jobId/status — Poll conversion progress
+  app.get(['/api/export/mp3/:jobId/status', '/export/mp3/:jobId/status'], (req, res) => {
+    const jobId = String(req.params.jobId ?? '');
+    if (!UUID_RE.test(jobId)) {
+      res.status(400).json({ detail: 'Invalid export job ID.' });
+      return;
+    }
+    const status = mp3Exporter.getJobStatus(jobId);
+    if (!status) {
+      res.status(404).json({ detail: 'Export job not found or expired.' });
+      return;
+    }
+    res.json(status);
+  });
+
+  // DELETE /api/export/mp3/:jobId — Cancel or remove export job
+  app.delete(['/api/export/mp3/:jobId', '/export/mp3/:jobId'], (req, res) => {
+    const jobId = String(req.params.jobId ?? '');
+    if (!UUID_RE.test(jobId)) {
+      res.status(400).json({ detail: 'Invalid export job ID.' });
+      return;
+    }
+    mp3Exporter.cancelOrDeleteJob(jobId);
+    res.status(204).end();
+  });
+
+  // GET /api/export/mp3/:jobId/download — Download finished full-book .mp3 file
+  app.get(
+    ['/api/export/mp3/:jobId/download', '/export/mp3/:jobId/download'],
+    async (req, res) => {
+      const jobId = String(req.params.jobId ?? '');
+      if (!UUID_RE.test(jobId)) {
+        res.status(400).json({ detail: 'Invalid export job ID.' });
+        return;
+      }
+      const ready = mp3Exporter.getReadyDownload(jobId);
+      if (!ready) {
+        res.status(404).json({ detail: 'MP3 file is not ready or has expired.' });
+        return;
+      }
+
+      try {
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${ready.fileName}"`
+        );
+        await serveAudioFileWithRange(req, res, ready.filePath);
+      } catch {
+        res.status(404).json({ detail: 'Exported MP3 file could not be read.' });
+      }
+    }
+  );
+
+  // Always return JSON for API/upload/TTS/export errors instead of Express default HTML pages
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     const isApiRoute =
       req.path.startsWith('/api/') ||
       req.path.startsWith('/documents') ||
-      req.path.startsWith('/tts');
+      req.path.startsWith('/tts') ||
+      req.path.startsWith('/export/');
     if (!isApiRoute) {
       next(err);
       return;

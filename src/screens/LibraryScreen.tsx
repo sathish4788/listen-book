@@ -1,5 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, Plus, Headphones, FileText, ShieldCheck, Trash2 } from 'lucide-react';
+import {
+  BookOpen,
+  Plus,
+  Headphones,
+  FileText,
+  ShieldCheck,
+  Trash2,
+  FileAudio,
+} from 'lucide-react';
 import { InstallBanner } from '../components/InstallBanner';
 import { getScannedCountsMap } from '../lib/db';
 import type { PWAInstallState } from '../hooks/usePWAInstall';
@@ -14,6 +22,7 @@ interface LibraryScreenProps {
   activeScannedCount: number;
   onAddDocument: () => void;
   onOpenPlayer: (docId: string) => void;
+  onOpenMp3Export: (docId: string) => void;
   onDeleteDocument: (docId: string) => void;
 }
 
@@ -34,6 +43,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   activeScannedCount,
   onAddDocument,
   onOpenPlayer,
+  onOpenMp3Export,
   onDeleteDocument,
 }) => {
   const [scannedCounts, setScannedCounts] = useState<Record<string, number>>({});
@@ -219,13 +229,25 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onOpenPlayer(doc.id)}
-                    className="inline-flex min-h-[48px] w-full items-center justify-center rounded-xl bg-amber-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
-                  >
-                    {hasStarted ? 'Resume' : 'Listen'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenPlayer(doc.id)}
+                      className="inline-flex min-h-[48px] flex-1 items-center justify-center rounded-xl bg-amber-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                    >
+                      {hasStarted ? 'Resume' : 'Listen'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenMp3Export(doc.id)}
+                      aria-label={`Convert ${doc.title} to MP3`}
+                      title="Convert full book to .mp3"
+                      className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-700 transition-colors hover:border-amber-300 hover:bg-amber-50/70 hover:text-amber-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-amber-500/40 dark:hover:bg-amber-950/30 dark:hover:text-amber-200"
+                    >
+                      <FileAudio className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>MP3</span>
+                    </button>
+                  </div>
                 </div>
               </article>
             );

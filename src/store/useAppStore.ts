@@ -14,6 +14,7 @@ import {
   fetchRemoteDocuments,
 } from '../lib/api';
 import type {
+  AmbientSoundPreset,
   BassLevel,
   DocumentSummary,
   PlaybackSpeed,
@@ -67,6 +68,8 @@ interface AppState {
   setDefaultSpeed: (speed: PlaybackSpeed) => void;
   setDefaultBass: (bass: BassLevel) => void;
   setTheme: (theme: ThemePreference) => void;
+  setAmbientSound: (ambientSound: AmbientSoundPreset) => void;
+  setAmbientVolume: (ambientVolume: number) => void;
   hydrateApp: () => Promise<void>;
   addParsedDocument: (
     summary: DocumentSummary,
@@ -84,6 +87,8 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   defaultSpeed: 1,
   defaultBass: 'medium',
   theme: readInitialTheme(),
+  ambientSound: 'off',
+  ambientVolume: 0.14,
 };
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -126,6 +131,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Ignore
     }
     applyThemeToDocument(theme);
+    void saveStoredPreferences(next);
+  },
+
+  setAmbientSound: (ambientSound) => {
+    const next = { ...get().preferences, ambientSound };
+    set({ preferences: next });
+    void saveStoredPreferences(next);
+  },
+
+  setAmbientVolume: (ambientVolume) => {
+    const clamped = Math.max(0.06, Math.min(0.3, Number.isFinite(ambientVolume) ? ambientVolume : 0.14));
+    const next = { ...get().preferences, ambientVolume: clamped };
+    set({ preferences: next });
     void saveStoredPreferences(next);
   },
 

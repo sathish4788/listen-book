@@ -285,3 +285,157 @@ export function getChapterBoundsForChunk(
     title: chunks[safeIdx]?.chapterTitle || 'Reading',
   };
 }
+
+export interface ExportableChapter {
+  chapterNumber: number;
+  title: string;
+  fileName: string;
+  startChunkIndex: number;
+  endChunkIndex: number;
+  chunkCount: number;
+  estimatedDurationSec: number;
+  isFrontMatter: boolean;
+}
+
+/**
+ * Formats a chapter MP3 filename strictly as `<Book_Name>_Chp<no>.mp3`
+ * so phone music and audiobook players sort and display chapters cleanly.
+ */
+export function formatChapterMp3Filename(
+  bookTitle: string,
+  chapterNumber: number
+): string {
+  const safeBase = bookTitle
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9 _-]+/g, ' ')
+    .replace(/\s+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 56);
+  const safeNum = Math.max(1, Math.floor(chapterNumber));
+  return `${safeBase || 'ListenBook'}_Chp${safeNum}.mp3`;
+}
+
+/**
+ * Groups parsed chapters into clean, substantial short chapters suitable for
+ * individual `.mp3` downloads (`Book_Name_Chp1.mp3`, `Book_Name_Chp2.mp3`, ...).
+ * - Merges tiny title-only heading stubs (e.g. "PART 1" / "HAPPINESS AND") with their following content
+ * - Splits very long single-chapter books into comfortable ~10-minute listening parts
+ */
+export function getExportableChapters(
+  bookTitle: string,
+  chunks: TextChunk[],
+  rawChapters?: ChapterInfo[],
+  options: { includeFrontMatter?: boolean } = {}
+): ExportableChapter[] {
+  if (chunks.length === 0) return [];
+
+  const nav = getNavigableChapters(chunks, rawChapters);
+  const includeFront = options.includeFrontMatter ?? false;
+
+  // Filter front matter unless explicitly requested (keep all if every chapter looks like front matter)
+  const nonFront = nav.filter((ch) => !ch.isFrontMatter);
+  const baseList = !includeFront && nonFront.length > 0 ? nonFront : nav;
+
+  // Merge tiny heading-only stubs (< 180 chars and 1 chunk) into the following chapter
+  const merged: Array<{
+    title: string;
+    startChunkIndex: number;
+    endChunkIndex: number;
+    isFrontMatter: boolean;
+  }> = [];
+
+  let pendingPrefixTitle: string | null = null;
+  let pendingStartIdx: number | null = null;
+
+  for (let i = 0; i < baseList.length; i++) {
+    const ch = baseList[i];
+    const spanChunks = chunks.slice(ch.startChunkIndex, ch.endChunkIndex + 1);
+    const totalChars = spanChunks.reduce((sum, c) => sum + c.charCount, 0);
+    const isTinyStub = spanChunks.length <= 1 && totalChars < 160 && i < baseList.length - 1;
+
+    if (isTinyStub) {
+      if (pendingStartIdx === null) {
+        pendingStartIdx = ch.startChunkIndex;
+        pendingPrefixTitle = ch.title;
+      } else {
+        pendingPrefixTitle = `${pendingPrefixTitle} · ${ch.title}`.slice(0, 90);
+      }
+      continue;
+    }
+
+    const startIdx = pendingStartIdx !== null ? pendingStartIdx : ch.startChunkIndex;
+    const combinedTitle =
+      pendingPrefixTitle &&
+      !ch.title.toLowerCase().includes(pendingPrefixTitle.toLowerCase())
+        ? `${pendingPrefixTitle}: ${ch.title}`.slice(0, 100)
+        : ch.title;
+
+    merged.push({
+      title: combinedTitle,
+      startChunkIndex: startIdx,
+      endChunkIndex: ch.endChunkIndex,
+      isFrontMatter: ch.isFrontMatter,
+    });
+    pendingPrefixTitle = null;
+    pendingStartIdx = null;
+  }
+
+  if (pendingStartIdx !== null && merged.length > 0) {
+    merged[merged.length - 1].endChunkIndex =
+      baseList[baseList.length - 1].endChunkIndex;
+  } else if (pendingStartIdx !== null) {
+    merged.push({
+      title: pendingPrefixTitle || bookTitle,
+      startChunkIndex: pendingStartIdx,
+      endChunkIndex: baseList[baseList.length - 1].endChunkIndex,
+      isFrontMatter: false,
+    });
+  }
+
+  // Split any oversized chapter (> 28 chunks, ~12 min) into manageable listening parts
+  const MAX_CHUNKS_PER_PART = 28;
+  const finalList: ExportableChapter[] = [];
+  let chapterNum = 1;
+
+  for (const item of merged) {
+    const count = item.endChunkIndex - item.startChunkIndex + 1;
+    if (count <= MAX_CHUNKS_PER_PART) {
+      const slice = chunks.slice(item.startChunkIndex, item.endChunkIndex + 1);
+      const dur = slice.reduce((sum, c) => sum + c.estimatedDurationSec, 0);
+      finalList.push({
+        chapterNumber: chapterNum,
+        title: item.title,
+        fileName: formatChapterMp3Filename(bookTitle, chapterNum),
+        startChunkIndex: item.startChunkIndex,
+        endChunkIndex: item.endChunkIndex,
+        chunkCount: count,
+        estimatedDurationSec: Math.round(dur),
+        isFrontMatter: item.isFrontMatter,
+      });
+      chapterNum += 1;
+    } else {
+      const parts = Math.ceil(count / MAX_CHUNKS_PER_PART);
+      for (let p = 0; p < parts; p++) {
+        const s = item.startChunkIndex + p * MAX_CHUNKS_PER_PART;
+        const e = Math.min(item.endChunkIndex, s + MAX_CHUNKS_PER_PART - 1);
+        const slice = chunks.slice(s, e + 1);
+        const dur = slice.reduce((sum, c) => sum + c.estimatedDurationSec, 0);
+        finalList.push({
+          chapterNumber: chapterNum,
+          title: parts > 1 ? `${item.title} (Part ${p + 1})` : item.title,
+          fileName: formatChapterMp3Filename(bookTitle, chapterNum),
+          startChunkIndex: s,
+          endChunkIndex: e,
+          chunkCount: e - s + 1,
+          estimatedDurationSec: Math.round(dur),
+          isFrontMatter: item.isFrontMatter,
+        });
+        chapterNum += 1;
+      }
+    }
+  }
+
+  return finalList;
+}
+

@@ -1,8 +1,10 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
+  AmbientSoundPreset,
   BassLevel,
   DocumentSummary,
   PlaybackPosition,
+  SavedChapterMp3Meta,
   TextChunk,
   UserPreferences,
   VoiceOption,
@@ -15,6 +17,10 @@ interface SavedAudioRecord {
   chunkIndex: number;
   blob: Blob;
   savedAt: number;
+}
+
+export interface SavedChapterMp3Record extends SavedChapterMp3Meta {
+  blob: Blob;
 }
 
 interface ListenBookDB extends DBSchema {
@@ -47,12 +53,20 @@ interface ListenBookDB extends DBSchema {
       'by-doc': string;
     };
   };
+  chapterMp3s: {
+    key: string;
+    value: SavedChapterMp3Record;
+    indexes: {
+      'by-doc': string;
+    };
+  };
 }
 
 const DB_NAME = 'listenbook-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 let dbPromise: Promise<IDBPDatabase<ListenBookDB>> | null = null;
+let persistentStorageRequested = false;
 
 export function makeAudioProfile(
   docId: string,
@@ -69,6 +83,31 @@ export function makeAudioKey(
   bass: BassLevel
 ): string {
   return `${docId}|${voice}|${bass}|${chunkIndex}`;
+}
+
+export function makeChapterMp3Key(docId: string, chapterNumber: number): string {
+  return `${docId}|chp|${chapterNumber}`;
+}
+
+/**
+ * Politely requests persistent device storage so mobile browsers (Android Chrome /
+ * installed PWAs) keep saved chapter MP3s and books safely on phone storage.
+ */
+export async function requestPersistentPhoneStorage(): Promise<boolean> {
+  if (persistentStorageRequested) return true;
+  persistentStorageRequested = true;
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.storage &&
+      typeof navigator.storage.persist === 'function'
+    ) {
+      return await navigator.storage.persist();
+    }
+  } catch {
+    // Ignore unsupported storage persist API
+  }
+  return false;
 }
 
 export function getDB(): Promise<IDBPDatabase<ListenBookDB>> {
@@ -92,6 +131,10 @@ export function getDB(): Promise<IDBPDatabase<ListenBookDB>> {
           const audioStore = db.createObjectStore('audioBlobs', { keyPath: 'key' });
           audioStore.createIndex('by-doc-profile', 'docProfile');
           audioStore.createIndex('by-doc', 'docId');
+        }
+        if (!db.objectStoreNames.contains('chapterMp3s')) {
+          const mp3Store = db.createObjectStore('chapterMp3s', { keyPath: 'key' });
+          mp3Store.createIndex('by-doc', 'docId');
         }
       },
     });
@@ -142,6 +185,7 @@ export async function saveDocumentWithChunks(
   chunks: TextChunk[]
 ): Promise<void> {
   try {
+    void requestPersistentPhoneStorage();
     const db = await getDB();
     const tx = db.transaction(['documents', 'chunks'], 'readwrite');
     await tx.objectStore('documents').put(summary);
@@ -223,6 +267,7 @@ export async function saveAudioBlob(
   blob: Blob
 ): Promise<void> {
   try {
+    void requestPersistentPhoneStorage();
     const db = await getDB();
     await db.put('audioBlobs', {
       key: makeAudioKey(docId, chunkIndex, voice, bass),
@@ -315,6 +360,97 @@ export async function getScannedCountsMap(
   return counts;
 }
 
+// --- Chapter MP3 Phone Storage Helpers ---
+
+export async function saveChapterMp3ToPhone(params: {
+  docId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  fileName: string;
+  voice: VoiceOption;
+  bass: BassLevel;
+  ambientSound: AmbientSoundPreset;
+  blob: Blob;
+}): Promise<SavedChapterMp3Meta> {
+  void requestPersistentPhoneStorage();
+  const key = makeChapterMp3Key(params.docId, params.chapterNumber);
+  const record: SavedChapterMp3Record = {
+    key,
+    docId: params.docId,
+    chapterNumber: params.chapterNumber,
+    chapterTitle: params.chapterTitle,
+    fileName: params.fileName,
+    voice: params.voice,
+    bass: params.bass,
+    ambientSound: params.ambientSound,
+    sizeBytes: params.blob.size,
+    savedAt: Date.now(),
+    blob: params.blob,
+  };
+  try {
+    const db = await getDB();
+    await db.put('chapterMp3s', record);
+  } catch {
+    // Allow immediate download even if device storage quota is tight
+  }
+  const { blob: _omit, ...meta } = record;
+  return meta;
+}
+
+export async function getSavedChapterMp3Metas(
+  docId: string
+): Promise<SavedChapterMp3Meta[]> {
+  try {
+    const db = await getDB();
+    const records = await db.getAllFromIndex('chapterMp3s', 'by-doc', docId);
+    return records
+      .map(({ blob: _omit, ...meta }) => meta)
+      .sort((a, b) => a.chapterNumber - b.chapterNumber);
+  } catch {
+    return [];
+  }
+}
+
+export async function getSavedChapterMp3Record(
+  docId: string,
+  chapterNumber: number
+): Promise<SavedChapterMp3Record | null> {
+  try {
+    const db = await getDB();
+    const rec = await db.get('chapterMp3s', makeChapterMp3Key(docId, chapterNumber));
+    return rec && rec.blob && rec.blob.size >= 256 ? rec : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteSavedChapterMp3(
+  docId: string,
+  chapterNumber: number
+): Promise<void> {
+  try {
+    const db = await getDB();
+    await db.delete('chapterMp3s', makeChapterMp3Key(docId, chapterNumber));
+  } catch {
+    // Ignore delete error
+  }
+}
+
+export async function deleteSavedChapterMp3sForDoc(docId: string): Promise<void> {
+  try {
+    const db = await getDB();
+    const keys = await db.getAllKeysFromIndex('chapterMp3s', 'by-doc', docId);
+    if (keys.length === 0) return;
+    const tx = db.transaction('chapterMp3s', 'readwrite');
+    for (const key of keys) {
+      await tx.store.delete(key);
+    }
+    await tx.done;
+  } catch {
+    // Ignore delete errors
+  }
+}
+
 export async function deleteSavedAudioForDoc(docId: string): Promise<void> {
   try {
     const db = await getDB();
@@ -339,6 +475,7 @@ export async function deleteStoredDocument(docId: string): Promise<void> {
     await tx.objectStore('positions').delete(docId);
     await tx.done;
     await deleteSavedAudioForDoc(docId);
+    await deleteSavedChapterMp3sForDoc(docId);
   } catch {
     // Ignore storage error
   }
@@ -348,9 +485,14 @@ export async function clearAudioAndRuntimeCaches(): Promise<number> {
   let clearedCount = 0;
   try {
     const db = await getDB();
-    const count = await db.count('audioBlobs');
-    if (count > 0) {
+    const audioCount = await db.count('audioBlobs');
+    if (audioCount > 0) {
       await db.clear('audioBlobs');
+      clearedCount += 1;
+    }
+    const mp3Count = await db.count('chapterMp3s');
+    if (mp3Count > 0) {
+      await db.clear('chapterMp3s');
       clearedCount += 1;
     }
   } catch {

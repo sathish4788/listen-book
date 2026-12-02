@@ -70,12 +70,28 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,webmanifest}'],
+          globIgnores: ['**/kokoro*.js', '**/ort-wasm*'],
+          maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/documents/, /^\/tts/, /^\/offline\.html$/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/documents/, /^\/tts/, /^\/export\//, /^\/offline\.html$/],
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/kokoro.*\.js$|\.wasm$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'listenbook-device-voice-v1',
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 90,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

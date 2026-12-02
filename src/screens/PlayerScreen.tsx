@@ -18,9 +18,17 @@ import {
   CheckCircle2,
   FileAudio,
   Download,
+  Trash2,
+  Sparkles,
+  HardDrive,
 } from 'lucide-react';
 import {
+  AMBIENT_PRESETS,
+  AMBIENT_VOLUME_LEVELS,
+} from '../lib/ambientSound';
+import {
   findStoryStartTarget,
+  getExportableChapters,
   getNavigableChapters,
 } from '../lib/bookNavigation';
 import type {
@@ -29,6 +37,7 @@ import type {
 } from '../hooks/useAudioPlayer';
 import type { BookMp3ExportController } from '../hooks/useBookMp3Export';
 import type {
+  AmbientSoundPreset,
   BassLevel,
   DocumentSummary,
   PlaybackSpeed,
@@ -45,12 +54,16 @@ interface PlayerScreenProps {
   voice: VoiceOption;
   speed: PlaybackSpeed;
   bass: BassLevel;
+  ambientSound: AmbientSoundPreset;
+  ambientVolume: number;
   player: AudioPlayerController;
   mp3Export: BookMp3ExportController;
   openExportPanelSignal?: number;
   onVoiceChange: (voice: VoiceOption) => void;
   onSpeedChange: (speed: PlaybackSpeed) => void;
   onBassChange: (bass: BassLevel) => void;
+  onAmbientSoundChange: (preset: AmbientSoundPreset) => void;
+  onAmbientVolumeChange: (volume: number) => void;
   onGoToUpload: () => void;
 }
 
@@ -88,19 +101,23 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
   voice,
   speed,
   bass,
+  ambientSound,
+  ambientVolume,
   player,
   mp3Export,
   openExportPanelSignal = 0,
   onVoiceChange,
   onSpeedChange,
   onBassChange,
+  onAmbientSoundChange,
+  onAmbientVolumeChange,
   onGoToUpload,
 }) => {
   const activeSentenceRef = useRef<HTMLButtonElement | null>(null);
   const [showAudioOptions, setShowAudioOptions] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
   const [showMp3Export, setShowMp3Export] = useState(false);
-  const [exportSkipFrontMatter, setExportSkipFrontMatter] = useState(true);
+  const [includeAmbientInMp3, setIncludeAmbientInMp3] = useState(true);
 
   const hasDoc = Boolean(activeDocument && chunks.length > 0);
   const activeExportForDoc =
@@ -109,9 +126,8 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
       : null;
   const isExportRunning = Boolean(
     activeExportForDoc &&
-      (activeExportForDoc.status === 'starting' ||
-        activeExportForDoc.status === 'synthesizing' ||
-        activeExportForDoc.status === 'merging')
+      activeExportForDoc.status !== 'ready' &&
+      activeExportForDoc.status !== 'failed'
   );
 
   // Open the MP3 export drawer automatically if triggered from the Library card icon
@@ -130,10 +146,28 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
     [chunks, activeDocument?.chapters]
   );
 
+  const exportChapters = useMemo(
+    () =>
+      activeDocument
+        ? getExportableChapters(
+            activeDocument.title,
+            chunks,
+            activeDocument.chapters,
+            { includeFrontMatter: false }
+          )
+        : [],
+    [activeDocument, chunks]
+  );
+
   const storyStart = useMemo(
     () => findStoryStartTarget(chunks, activeDocument?.chapters),
     [chunks, activeDocument?.chapters]
   );
+
+  const activeAmbientLabel =
+    AMBIENT_PRESETS.find((p) => p.id === ambientSound)?.label ?? 'Off';
+  const effectiveExportAmbient: AmbientSoundPreset =
+    ambientSound !== 'off' && includeAmbientInMp3 ? ambientSound : 'off';
 
   const activeNavChapter = useMemo(
     () =>
@@ -395,12 +429,12 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
                 setShowAudioOptions(false);
               }}
               aria-expanded={showMp3Export}
-              aria-label="Convert full book to MP3"
-              title="Convert entire book to a single .mp3 file"
+              aria-label="Download chapter MP3 files"
+              title="Convert & save chapter-wise .mp3 files on your phone"
               data-testid="open-mp3-export"
               className={`inline-flex min-h-[48px] items-center gap-1.5 rounded-xl border px-3 text-sm font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
-                activeExportForDoc?.status === 'ready'
-                  ? 'border-emerald-400 bg-emerald-50 text-emerald-900 dark:border-emerald-500/50 dark:bg-emerald-950/50 dark:text-emerald-200'
+                mp3Export.savedCount > 0 && !isExportRunning && !showMp3Export
+                  ? 'border-emerald-300 bg-emerald-50/70 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/35 dark:text-emerald-200'
                   : isExportRunning || showMp3Export
                   ? 'border-amber-400 bg-amber-50 text-amber-950 dark:border-amber-500/50 dark:bg-amber-950/40 dark:text-amber-200'
                   : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
@@ -414,6 +448,8 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
               <span className="hidden sm:inline">
                 {isExportRunning
                   ? `${activeExportForDoc?.percent ?? 0}%`
+                  : mp3Export.savedCount > 0
+                  ? `MP3 (${mp3Export.savedCount})`
                   : 'MP3'}
               </span>
             </button>
@@ -455,8 +491,12 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
                 setShowMp3Export(false);
               }}
               aria-expanded={showAudioOptions}
-              aria-label="Audio options"
-              className="inline-flex min-h-[48px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              aria-label="Audio and background focus sound options"
+              className={`inline-flex min-h-[48px] items-center gap-1.5 rounded-xl border px-3 text-sm font-medium transition-colors whitespace-nowrap ${
+                ambientSound !== 'off' && !showAudioOptions
+                  ? 'border-amber-300 bg-amber-50/70 text-amber-950 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-200'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
             >
               <SlidersHorizontal className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">Sound</span>
@@ -469,167 +509,283 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
           </div>
         </div>
 
-        {/* Full-Book MP3 Converter & Download Panel (Playable in Any Phone Music/Audiobook App) */}
-        {(showMp3Export || isExportRunning || activeExportForDoc?.status === 'ready') &&
-          activeDocument && (
-            <div
-              data-testid="mp3-export-panel"
-              className="mt-3.5 space-y-3 rounded-xl border border-slate-200 bg-slate-50/90 p-4 dark:border-slate-700 dark:bg-slate-900/70"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="flex items-center gap-2 text-sm font-semibold text-slate-950 dark:text-white">
-                    <FileAudio
-                      className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
-                      aria-hidden="true"
-                    />
-                    <span>Convert Complete Book to MP3</span>
-                  </p>
-                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
-                    Saves the entire book as one .mp3 file you can play in any music or audiobook player on your phone.
-                  </p>
-                </div>
-                {!isExportRunning && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMp3Export(false);
-                      if (
-                        activeExportForDoc?.status === 'ready' ||
-                        activeExportForDoc?.status === 'failed'
-                      ) {
-                        mp3Export.dismissExport();
-                      }
-                    }}
-                    aria-label="Close MP3 converter"
-                    className="flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-                  >
-                    <X className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                )}
+        {/* Chapter-Wise Short MP3 Downloads & Phone Storage Panel (Works in Installed Mobile PWA) */}
+        {(showMp3Export || isExportRunning) && activeDocument && (
+          <div
+            data-testid="mp3-export-panel"
+            className="mt-3.5 space-y-3.5 rounded-xl border border-slate-200 bg-slate-50/90 p-4 dark:border-slate-700 dark:bg-slate-900/70"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="flex items-center gap-2 text-sm font-semibold text-slate-950 dark:text-white">
+                  <FileAudio
+                    className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+                    aria-hidden="true"
+                  />
+                  <span>Chapter MP3 Downloads</span>
+                </p>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                  Short chapter files saved in your phone storage (
+                  <span className="font-mono text-[11px] text-slate-800 dark:text-slate-200">
+                    {exportChapters[0]?.fileName ?? 'Book_Chp1.mp3'}
+                  </span>
+                  ) for any phone player — works inside the installed mobile app too.
+                </p>
               </div>
-
-              {isExportRunning && activeExportForDoc ? (
-                <div className="space-y-2.5" role="status" aria-live="polite">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
-                      <Loader2
-                        className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600 dark:text-amber-400"
-                        aria-hidden="true"
-                      />
-                      <span>
-                        {activeExportForDoc.status === 'merging'
-                          ? 'Combining into a single .mp3 file…'
-                          : activeExportForDoc.status === 'starting'
-                          ? 'Starting full-book conversion…'
-                          : `Reading & converting (${activeExportForDoc.completed} of ${activeExportForDoc.total} sections)…`}
-                      </span>
-                    </span>
-                    <span className="font-mono-nums font-semibold text-amber-800 dark:text-amber-300">
-                      {activeExportForDoc.percent}%
-                    </span>
-                  </div>
-
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-                    <div
-                      className="h-full rounded-full bg-amber-600 transition-all duration-300 dark:bg-amber-500"
-                      style={{ width: `${Math.max(4, activeExportForDoc.percent)}%` }}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 pt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    <span>You can keep browsing while this finishes.</span>
-                    <button
-                      type="button"
-                      onClick={() => void mp3Export.cancelExport()}
-                      className="inline-flex min-h-[36px] items-center gap-1 rounded-lg px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
-                    >
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Cancel</span>
-                    </button>
-                  </div>
-                </div>
-              ) : activeExportForDoc?.status === 'ready' ? (
-                <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/80 p-3.5 dark:border-emerald-500/30 dark:bg-emerald-950/35">
-                  <div className="flex items-start gap-2.5">
-                    <CheckCircle2
-                      className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400"
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold text-slate-950 dark:text-white">
-                        Full book ready as .mp3
-                      </p>
-                      <p className="mt-0.5 truncate text-xs text-slate-600 dark:text-slate-300">
-                        {activeExportForDoc.fileName}
-                        {activeExportForDoc.fileSizeBytes > 0
-                          ? ` · ${formatFileBytes(activeExportForDoc.fileSizeBytes)}`
-                          : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={mp3Export.triggerDownload}
-                      data-testid="download-ready-mp3"
-                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
-                    >
-                      <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span>Download .mp3</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {storyStart && storyStart.chunkIndex > 0 && (
-                    <label className="flex min-h-[40px] cursor-pointer items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={exportSkipFrontMatter}
-                        onChange={(e) => setExportSkipFrontMatter(e.target.checked)}
-                        className="h-4 w-4 rounded border-slate-300 accent-amber-600"
-                      />
-                      <span>
-                        Skip cover &amp; index — start MP3 at {storyStart.label}
-                      </span>
-                    </label>
-                  )}
-
-                  {activeExportForDoc?.status === 'failed' && activeExportForDoc.error && (
-                    <p
-                      role="alert"
-                      className="rounded-lg bg-amber-50 px-3 py-2 text-xs font-medium text-amber-950 dark:bg-amber-950/50 dark:text-amber-200"
-                    >
-                      {activeExportForDoc.error}
-                    </p>
-                  )}
-
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs capitalize text-slate-500 dark:text-slate-400">
-                      {voice} voice · {bass} warm bass
-                    </span>
-                    <button
-                      type="button"
-                      disabled={!hasDoc}
-                      onClick={() =>
-                        void mp3Export.startExport(activeDocument, chunks, {
-                          voice,
-                          bass,
-                          skipFrontMatter: exportSkipFrontMatter,
-                        })
-                      }
-                      data-testid="start-mp3-export-button"
-                      className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-amber-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-amber-700 disabled:opacity-50 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
-                    >
-                      <FileAudio className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span>Convert Book to .mp3</span>
-                    </button>
-                  </div>
-                </div>
+              {!isExportRunning && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMp3Export(false);
+                    if (
+                      activeExportForDoc?.status === 'ready' ||
+                      activeExportForDoc?.status === 'failed'
+                    ) {
+                      mp3Export.dismissExport();
+                    }
+                  }}
+                  aria-label="Close chapter MP3 panel"
+                  className="flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
               )}
             </div>
-          )}
+
+            {/* Phone Storage Summary & Batch Action */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/80 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/40">
+              <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                <HardDrive className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span>
+                  Phone storage:{' '}
+                  <strong className="font-mono-nums text-slate-950 dark:text-white">
+                    {mp3Export.savedCount} of {exportChapters.length}
+                  </strong>{' '}
+                  chapters
+                  {mp3Export.savedTotalBytes > 0
+                    ? ` (${formatFileBytes(mp3Export.savedTotalBytes)})`
+                    : ''}
+                </span>
+              </div>
+
+              {!isExportRunning && exportChapters.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void mp3Export.exportAllChapters(
+                      activeDocument,
+                      chunks,
+                      exportChapters,
+                      {
+                        voice,
+                        bass,
+                        ambientSound: effectiveExportAmbient,
+                        ambientVolume,
+                      }
+                    )
+                  }
+                  data-testid="save-all-chapters-mp3"
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1 font-semibold text-white transition-colors hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                >
+                  <DownloadCloud className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {mp3Export.savedCount >= exportChapters.length
+                      ? 'Rebuild All'
+                      : mp3Export.savedCount > 0
+                      ? 'Save Remaining to Phone'
+                      : 'Save All to Phone'}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {/* Optional Mild Background Focus Sound Toggle for MP3s */}
+            {ambientSound !== 'off' && (
+              <label className="flex min-h-[36px] cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={includeAmbientInMp3}
+                  onChange={(e) => setIncludeAmbientInMp3(e.target.checked)}
+                  disabled={isExportRunning}
+                  className="h-4 w-4 rounded border-slate-300 accent-amber-600"
+                />
+                <span>
+                  Mix mild <strong>{activeAmbientLabel}</strong> focus sound into chapter .mp3 files
+                </span>
+              </label>
+            )}
+
+            {/* Active Conversion Progress Bar */}
+            {isExportRunning && activeExportForDoc && (
+              <div
+                className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/80 p-3 dark:border-amber-500/30 dark:bg-amber-950/35"
+                role="status"
+                aria-live="polite"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="flex min-w-0 items-center gap-1.5 font-medium text-slate-900 dark:text-slate-100">
+                    <Loader2
+                      className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600 dark:text-amber-400"
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">
+                      {activeExportForDoc.batchTotal
+                        ? `Chapter ${activeExportForDoc.batchIndex} of ${activeExportForDoc.batchTotal} · `
+                        : ''}
+                      {activeExportForDoc.statusText}
+                    </span>
+                  </span>
+                  <span className="font-mono-nums shrink-0 font-semibold text-amber-800 dark:text-amber-300">
+                    {activeExportForDoc.percent}%
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-amber-200/70 dark:bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-amber-600 transition-all duration-300 dark:bg-amber-400"
+                    style={{ width: `${Math.max(4, activeExportForDoc.percent)}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                  <span className="truncate font-mono">{activeExportForDoc.fileName}</span>
+                  <button
+                    type="button"
+                    onClick={() => void mp3Export.cancelExport()}
+                    className="inline-flex min-h-[32px] shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 font-medium text-slate-700 hover:bg-amber-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Cancel</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Status / Error Feedback */}
+            {activeExportForDoc?.status === 'ready' && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs font-medium text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/35 dark:text-emerald-200"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{activeExportForDoc.statusText}</span>
+              </div>
+            )}
+
+            {activeExportForDoc?.status === 'failed' && activeExportForDoc.error && (
+              <p
+                role="alert"
+                className="rounded-lg bg-amber-50 px-3 py-2 text-xs font-medium text-amber-950 dark:bg-amber-950/50 dark:text-amber-200"
+              >
+                {activeExportForDoc.error}
+              </p>
+            )}
+
+            {/* Scrollable Chapter-Wise List */}
+            <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+              {exportChapters.map((chp) => {
+                const saved = mp3Export.savedChapters[chp.chapterNumber];
+                const isThisRunning =
+                  isExportRunning &&
+                  activeExportForDoc?.chapterNumber === chp.chapterNumber;
+                const estMins = Math.max(1, Math.round(chp.estimatedDurationSec / 60));
+
+                return (
+                  <div
+                    key={chp.chapterNumber}
+                    data-testid={`chapter-mp3-row-${chp.chapterNumber}`}
+                    className="flex items-center justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                        <span className="font-mono-nums mr-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                          Chp {chp.chapterNumber}
+                        </span>
+                        {chp.title}
+                      </p>
+                      <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="truncate font-mono">{chp.fileName}</span>
+                        <span>· ~{estMins}m</span>
+                        {saved && (
+                          <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                            · On phone ({formatFileBytes(saved.sizeBytes)})
+                          </span>
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {isThisRunning ? (
+                        <span className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-amber-100 px-2.5 text-xs font-semibold text-amber-900 dark:bg-amber-500/20 dark:text-amber-200">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          <span className="font-mono-nums">
+                            {activeExportForDoc?.percent ?? 0}%
+                          </span>
+                        </span>
+                      ) : saved ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void mp3Export.downloadSavedChapter(
+                                activeDocument.id,
+                                chp.chapterNumber
+                              )
+                            }
+                            data-testid={`download-chp-mp3-${chp.chapterNumber}`}
+                            aria-label={`Download ${chp.fileName}`}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+                          >
+                            <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Download</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isExportRunning}
+                            onClick={() =>
+                              void mp3Export.removeSavedChapter(
+                                activeDocument.id,
+                                chp.chapterNumber
+                              )
+                            }
+                            aria-label={`Remove ${chp.fileName} from phone storage`}
+                            title="Remove from phone storage"
+                            className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-red-600 disabled:opacity-40 dark:hover:bg-slate-800 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isExportRunning}
+                          onClick={() =>
+                            void mp3Export.exportChapter(
+                              activeDocument,
+                              chunks,
+                              chp,
+                              {
+                                voice,
+                                bass,
+                                ambientSound: effectiveExportAmbient,
+                                ambientVolume,
+                              }
+                            )
+                          }
+                          data-testid={`convert-chp-mp3-${chp.chapterNumber}`}
+                          aria-label={`Convert and save ${chp.fileName}`}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 text-xs font-semibold text-amber-950 transition-colors hover:bg-amber-100 disabled:opacity-40 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200 dark:hover:bg-amber-950/70"
+                        >
+                          <FileAudio className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Save .mp3</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Crystal-Clear Chapter Scanning & Preparation Banner (Prevents Breaks Between Sentences) */}
         {player.chapterPrep && (
@@ -876,6 +1032,69 @@ export const PlayerScreen: React.FC<PlayerScreenProps> = ({
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+
+            {/* Mild Pleasant Background Sound for Concentration */}
+            <div className="border-t border-slate-100 pt-4 dark:border-slate-800/80">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  <span>Background Focus Sound</span>
+                </p>
+                {ambientSound !== 'off' && (
+                  <div className="flex items-center gap-1">
+                    {AMBIENT_VOLUME_LEVELS.map((lvl) => {
+                      const active = Math.abs(ambientVolume - lvl.value) < 0.035;
+                      return (
+                        <button
+                          key={lvl.id}
+                          type="button"
+                          onClick={() => onAmbientVolumeChange(lvl.value)}
+                          aria-pressed={active}
+                          className={`min-h-[32px] rounded-lg px-2.5 text-[11px] font-semibold transition-colors ${
+                            active
+                              ? 'bg-amber-600 text-white dark:bg-amber-500 dark:text-slate-950'
+                              : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {lvl.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-2.5 grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+                {AMBIENT_PRESETS.map((preset) => {
+                  const active = ambientSound === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => onAmbientSoundChange(preset.id)}
+                      aria-pressed={active}
+                      data-testid={`ambient-${preset.id}`}
+                      className={`flex min-h-[46px] flex-col items-center justify-center rounded-xl px-2 py-1.5 text-center transition-colors ${
+                        active
+                          ? 'bg-slate-950 text-white dark:bg-white dark:text-slate-950'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      <span className="text-xs font-semibold">{preset.label}</span>
+                      <span
+                        className={`text-[10px] ${
+                          active
+                            ? 'text-slate-300 dark:text-slate-600'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {preset.description}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>

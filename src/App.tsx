@@ -6,6 +6,7 @@ import { OfflineBanner } from './components/OfflineBanner';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { useBookMp3Export } from './hooks/useBookMp3Export';
 import { usePWAInstall } from './hooks/usePWAInstall';
+import { ambientSoundEngine } from './lib/ambientSound';
 import { LibraryScreen } from './screens/LibraryScreen';
 import { UploadScreen } from './screens/UploadScreen';
 import { PlayerScreen } from './screens/PlayerScreen';
@@ -27,6 +28,8 @@ export default function App() {
     setDefaultSpeed,
     setDefaultBass,
     setTheme,
+    setAmbientSound,
+    setAmbientVolume,
     hydrateApp,
     addParsedDocument,
     openDocument,
@@ -56,11 +59,26 @@ export default function App() {
     onProgressPersisted: updateDocumentProgress,
   });
 
-  const mp3Export = useBookMp3Export();
+  const mp3Export = useBookMp3Export(activeDocumentId);
 
   useEffect(() => {
     void hydrateApp();
   }, [hydrateApp]);
+
+  // Smoothly fade mild concentration background sound in while reading aloud and out when paused
+  useEffect(() => {
+    ambientSoundEngine.sync(
+      preferences.ambientSound,
+      preferences.ambientVolume,
+      player.isPlaying
+    );
+  }, [preferences.ambientSound, preferences.ambientVolume, player.isPlaying]);
+
+  useEffect(() => {
+    return () => {
+      ambientSoundEngine.stopImmediate();
+    };
+  }, []);
 
   useEffect(() => {
     applyThemeToDocument(preferences.theme);
@@ -87,10 +105,13 @@ export default function App() {
 
   const isExportActive = Boolean(
     mp3Export.exportState &&
-      (mp3Export.exportState.status === 'starting' ||
-        mp3Export.exportState.status === 'synthesizing' ||
-        mp3Export.exportState.status === 'merging' ||
-        mp3Export.exportState.status === 'ready')
+      mp3Export.exportState.status !== 'failed'
+  );
+
+  const isExportRunning = Boolean(
+    mp3Export.exportState &&
+      mp3Export.exportState.status !== 'ready' &&
+      mp3Export.exportState.status !== 'failed'
   );
 
   const showMiniPlayer =
@@ -123,13 +144,10 @@ export default function App() {
                 {activeDocument.title}
               </p>
               <p className="truncate text-xs text-slate-600 dark:text-slate-400">
-                {mp3Export.exportState &&
-                (mp3Export.exportState.status === 'starting' ||
-                  mp3Export.exportState.status === 'synthesizing' ||
-                  mp3Export.exportState.status === 'merging')
-                  ? `Converting full book to MP3 (${mp3Export.exportState.percent}%) · Tap to view`
+                {isExportRunning && mp3Export.exportState
+                  ? `Saving Chp ${mp3Export.exportState.chapterNumber} .mp3 (${mp3Export.exportState.percent}%) · Tap to view`
                   : mp3Export.exportState?.status === 'ready'
-                  ? 'Full book .mp3 ready to download · Tap to save'
+                  ? `${mp3Export.exportState.fileName} saved on phone · Tap to open`
                   : player.chapterPrep
                   ? `Preparing ${player.chapterPrep.chapterTitle} (${player.chapterPrep.percent}%) · Tap to view`
                   : player.isBackgroundScanning
@@ -193,12 +211,16 @@ export default function App() {
             voice={preferences.defaultVoice}
             speed={preferences.defaultSpeed}
             bass={preferences.defaultBass}
+            ambientSound={preferences.ambientSound}
+            ambientVolume={preferences.ambientVolume}
             player={player}
             mp3Export={mp3Export}
             openExportPanelSignal={openExportPanelSignal}
             onVoiceChange={setDefaultVoice}
             onSpeedChange={setDefaultSpeed}
             onBassChange={setDefaultBass}
+            onAmbientSoundChange={setAmbientSound}
+            onAmbientVolumeChange={setAmbientVolume}
             onGoToUpload={() => setActiveScreen('upload')}
           />
         )}
@@ -211,6 +233,8 @@ export default function App() {
             onSetDefaultVoice={setDefaultVoice}
             onSetDefaultSpeed={setDefaultSpeed}
             onSetDefaultBass={setDefaultBass}
+            onSetAmbientSound={setAmbientSound}
+            onSetAmbientVolume={setAmbientVolume}
           />
         )}
       </AppShell>
@@ -226,3 +250,4 @@ export default function App() {
     </>
   );
 }
+

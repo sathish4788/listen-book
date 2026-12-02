@@ -8,11 +8,28 @@ export type BassLevel = 'off' | 'low' | 'medium' | 'high';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 
+export type AmbientSoundPreset = 'off' | 'rain' | 'warmth' | 'brown' | 'breeze';
+
 export interface UserPreferences {
   defaultVoice: VoiceOption;
   defaultSpeed: PlaybackSpeed;
   defaultBass: BassLevel;
   theme: ThemePreference;
+  ambientSound: AmbientSoundPreset;
+  ambientVolume: number;
+}
+
+export interface SavedChapterMp3Meta {
+  key: string;
+  docId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  fileName: string;
+  voice: VoiceOption;
+  bass: BassLevel;
+  ambientSound: AmbientSoundPreset;
+  sizeBytes: number;
+  savedAt: number;
 }
 
 export interface SentenceSpan {

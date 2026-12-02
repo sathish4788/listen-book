@@ -11,7 +11,9 @@ import { chunkSegments, splitSentences } from '../src/server/chunker.ts';
 import { parseDocxBuffer } from '../src/server/documentParser.ts';
 import {
   findStoryStartTarget,
+  formatChapterMp3Filename,
   getChapterBoundsForChunk,
+  getExportableChapters,
 } from '../src/lib/bookNavigation.ts';
 
 test('strips repeated running headers, footers, and standalone page numbers', () => {
@@ -252,3 +254,72 @@ test('skips Contents directly to Introduction when a book opens with Contents ->
   assert.equal(target.label, 'INTRODUCTION');
   assert.equal(target.kind, 'intro');
 });
+
+test('formats chapter MP3 filenames cleanly as <Book_Name>_Chp<no>.mp3 and groups exportable chapters', () => {
+  assert.equal(
+    formatChapterMp3Filename('You Become What You Think!', 1),
+    'You_Become_What_You_Think_Chp1.mp3'
+  );
+  assert.equal(
+    formatChapterMp3Filename('Atomic Habits: Easy & Proven', 12),
+    'Atomic_Habits_Easy_Proven_Chp12.mp3'
+  );
+
+  const longBody = 'Mindfulness grows stronger with daily calm practice. '.repeat(8);
+  const sampleChunks = [
+    {
+      index: 0,
+      chapterIndex: 0,
+      chapterTitle: 'Contents',
+      pageStart: 1,
+      pageEnd: 1,
+      text: 'Contents. Chapter 1 5. Chapter 2 18. Chapter 3 32.',
+      charCount: 50,
+      estimatedDurationSec: 4,
+      sentences: [{ index: 0, text: 'Contents.', startChar: 0, endChar: 9 }],
+    },
+    {
+      index: 1,
+      chapterIndex: 1,
+      chapterTitle: 'PART 1',
+      pageStart: 3,
+      pageEnd: 3,
+      text: 'PART 1',
+      charCount: 6,
+      estimatedDurationSec: 1,
+      sentences: [{ index: 0, text: 'PART 1', startChar: 0, endChar: 6 }],
+    },
+    {
+      index: 2,
+      chapterIndex: 2,
+      chapterTitle: 'Happiness and Calm',
+      pageStart: 4,
+      pageEnd: 4,
+      text: longBody,
+      charCount: longBody.length,
+      estimatedDurationSec: 45,
+      sentences: [{ index: 0, text: longBody, startChar: 0, endChar: longBody.length }],
+    },
+    {
+      index: 3,
+      chapterIndex: 3,
+      chapterTitle: 'Daily Focus',
+      pageStart: 10,
+      pageEnd: 10,
+      text: longBody,
+      charCount: longBody.length,
+      estimatedDurationSec: 45,
+      sentences: [{ index: 0, text: longBody, startChar: 0, endChar: longBody.length }],
+    },
+  ];
+
+  const exportable = getExportableChapters('You Become What You Think', sampleChunks);
+  assert.equal(exportable.length, 2);
+  assert.equal(exportable[0].chapterNumber, 1);
+  assert.equal(exportable[0].fileName, 'You_Become_What_You_Think_Chp1.mp3');
+  assert.equal(exportable[0].startChunkIndex, 1);
+  assert.equal(exportable[0].endChunkIndex, 2);
+  assert.equal(exportable[1].chapterNumber, 2);
+  assert.equal(exportable[1].fileName, 'You_Become_What_You_Think_Chp2.mp3');
+});
+

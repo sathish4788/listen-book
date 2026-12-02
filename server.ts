@@ -11,6 +11,7 @@ import { parseDocxBuffer, parsePdfBuffer } from './src/server/documentParser.ts'
 import { BookMp3ExportManager } from './src/server/mp3Exporter.ts';
 import { CachedTTSService, PREVIEW_TEXT } from './src/server/ttsService.ts';
 import type {
+  AmbientSoundPreset,
   BassLevel,
   DocumentSummary,
   TextChunk,
@@ -43,6 +44,13 @@ const UUID_RE =
 
 const VALID_VOICES = new Set<VoiceOption>(['female', 'male']);
 const VALID_BASS = new Set<BassLevel>(['off', 'low', 'medium', 'high']);
+const VALID_AMBIENT = new Set<AmbientSoundPreset>([
+  'off',
+  'rain',
+  'warmth',
+  'brown',
+  'breeze',
+]);
 
 interface StoredDocumentPayload {
   summary: DocumentSummary;
@@ -57,6 +65,17 @@ function parseVoice(raw: unknown): VoiceOption {
 function parseBass(raw: unknown): BassLevel {
   const b = String(raw ?? 'medium').toLowerCase() as BassLevel;
   return VALID_BASS.has(b) ? b : 'medium';
+}
+
+function parseAmbientSound(raw: unknown): AmbientSoundPreset {
+  const a = String(raw ?? 'off').toLowerCase() as AmbientSoundPreset;
+  return VALID_AMBIENT.has(a) ? a : 'off';
+}
+
+function parseAmbientVolume(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 0.14;
+  return Math.max(0.03, Math.min(0.32, num));
 }
 
 function isCandidateFastApiUrl(rawUrl: string | undefined): string {
@@ -630,7 +649,7 @@ async function startServer() {
     }
   });
 
-  // POST /api/export/mp3 — Start full-book MP3 conversion job
+  // POST /api/export/mp3 — Start chapter or book MP3 conversion job
   app.post(
     ['/api/export/mp3', '/export/mp3'],
     express.json({ limit: '4mb' }),
@@ -638,8 +657,12 @@ async function startServer() {
       const body = (req.body ?? {}) as {
         title?: unknown;
         author?: unknown;
+        album?: unknown;
+        fileName?: unknown;
         voice?: unknown;
         bass?: unknown;
+        ambientSound?: unknown;
+        ambientVolume?: unknown;
         chunks?: unknown;
       };
       if (!Array.isArray(body.chunks) || body.chunks.length === 0) {
@@ -649,15 +672,23 @@ async function startServer() {
       const chunks = body.chunks.map((c) => (typeof c === 'string' ? c : ''));
       const title = typeof body.title === 'string' ? body.title : 'ListenBook Audiobook';
       const author = typeof body.author === 'string' ? body.author : 'ListenBook';
+      const album = typeof body.album === 'string' ? body.album : title;
+      const fileName = typeof body.fileName === 'string' ? body.fileName : undefined;
       const voice = parseVoice(body.voice);
       const bass = parseBass(body.bass);
+      const ambientSound = parseAmbientSound(body.ambientSound);
+      const ambientVolume = parseAmbientVolume(body.ambientVolume);
 
       try {
         const snapshot = mp3Exporter.startExport({
           title,
           author,
+          album,
+          fileName,
           voice,
           bass,
+          ambientSound,
+          ambientVolume,
           chunks,
         });
         res.status(202).json(snapshot);

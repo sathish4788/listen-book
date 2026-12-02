@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { Sun, Moon, Monitor, Trash2, CheckCircle2 } from 'lucide-react';
+import { Sun, Moon, Monitor, Trash2, CheckCircle2, Sparkles } from 'lucide-react';
 import { InstallBanner } from '../components/InstallBanner';
+import { AMBIENT_PRESETS, AMBIENT_VOLUME_LEVELS } from '../lib/ambientSound';
 import { clearAudioAndRuntimeCaches } from '../lib/db';
 import type { PWAInstallState } from '../hooks/usePWAInstall';
 import type {
+  AmbientSoundPreset,
   BassLevel,
   PlaybackSpeed,
   ThemePreference,
@@ -18,6 +20,8 @@ interface SettingsScreenProps {
   onSetDefaultVoice: (voice: VoiceOption) => void;
   onSetDefaultSpeed: (speed: PlaybackSpeed) => void;
   onSetDefaultBass: (bass: BassLevel) => void;
+  onSetAmbientSound: (preset: AmbientSoundPreset) => void;
+  onSetAmbientVolume: (volume: number) => void;
 }
 
 const SPEEDS: PlaybackSpeed[] = [1, 1.25, 1.5, 2];
@@ -30,6 +34,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSetDefaultVoice,
   onSetDefaultSpeed,
   onSetDefaultBass,
+  onSetAmbientSound,
+  onSetAmbientVolume,
 }) => {
   const [clearing, setClearing] = useState(false);
   const [cacheMessage, setCacheMessage] = useState<string | null>(null);
@@ -197,6 +203,65 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     {level}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            {/* Mild Background Focus Sound */}
+            <div className="border-t border-slate-100 pt-5 dark:border-slate-800/80">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="flex items-center gap-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
+                  <Sparkles className="h-4 w-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  <span>Background Focus Sound</span>
+                </p>
+                {preferences.ambientSound !== 'off' && (
+                  <div className="flex items-center gap-1.5">
+                    {AMBIENT_VOLUME_LEVELS.map((lvl) => {
+                      const active = Math.abs(preferences.ambientVolume - lvl.value) < 0.035;
+                      return (
+                        <button
+                          key={lvl.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => onSetAmbientVolume(lvl.value)}
+                          className={`min-h-[36px] rounded-lg border px-2.5 text-xs font-semibold transition-colors ${
+                            active
+                              ? 'border-amber-600 bg-amber-50 text-amber-950 dark:border-amber-400 dark:bg-amber-500/15 dark:text-amber-200'
+                              : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {lvl.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Plays gently beneath the narrator for calm concentration and fades out automatically when paused.
+              </p>
+
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {AMBIENT_PRESETS.map((preset) => {
+                  const active = preferences.ambientSound === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onSetAmbientSound(preset.id)}
+                      className={`flex min-h-[52px] flex-col items-start justify-center rounded-xl border px-3 py-2 text-left transition-colors ${
+                        active
+                          ? 'border-amber-600 bg-amber-50 text-amber-950 dark:border-amber-400 dark:bg-amber-500/15 dark:text-amber-200'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="text-sm font-semibold">{preset.label}</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {preset.description}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </section>

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { BassLevel, VoiceOption } from '../types/app.ts';
+import type { AmbientSoundPreset, BassLevel, VoiceOption } from '../types/app.ts';
 import { CachedTTSService, sanitizeSpokenText } from './ttsService.ts';
 
 export type Mp3ExportStatus =
@@ -16,9 +16,12 @@ export interface Mp3ExportJobSnapshot {
   jobId: string;
   title: string;
   author: string;
+  album: string;
   fileName: string;
   voice: VoiceOption;
   bass: BassLevel;
+  ambientSound: AmbientSoundPreset;
+  ambientVolume: number;
   status: Mp3ExportStatus;
   completed: number;
   total: number;
@@ -39,15 +42,23 @@ const UUID_RE =
 const MAX_CHUNKS_PER_EXPORT = 2500;
 const MAX_CHARS_PER_CHUNK = 2000;
 const JOB_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const VALID_AMBIENT = new Set<AmbientSoundPreset>([
+  'off',
+  'rain',
+  'warmth',
+  'brown',
+  'breeze',
+]);
 
-export function sanitizeMp3Filename(rawTitle: string): string {
-  const cleaned = rawTitle
+export function sanitizeMp3Filename(rawName: string): string {
+  const withoutExt = rawName.replace(/\.mp3$/i, '');
+  const cleaned = withoutExt
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^A-Za-z0-9 _-]+/g, ' ')
     .replace(/\s+/g, '_')
     .replace(/^[_-]+|[_-]+$/g, '')
-    .slice(0, 72);
+    .slice(0, 76);
   return `${cleaned || 'ListenBook_Audiobook'}.mp3`;
 }
 
@@ -63,6 +74,17 @@ function sanitizeMetadataTag(raw: string, fallback: string): string {
     .trim()
     .slice(0, 160);
   return cleaned || fallback;
+}
+
+function parseAmbientPreset(raw: unknown): AmbientSoundPreset {
+  const val = String(raw ?? 'off').toLowerCase() as AmbientSoundPreset;
+  return VALID_AMBIENT.has(val) ? val : 'off';
+}
+
+function parseAmbientVolume(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 0.14;
+  return Math.max(0.03, Math.min(0.32, num));
 }
 
 export class BookMp3ExportManager {
@@ -107,8 +129,12 @@ export class BookMp3ExportManager {
   startExport(params: {
     title: string;
     author: string;
+    album?: string;
+    fileName?: string;
     voice: VoiceOption;
     bass: BassLevel;
+    ambientSound?: AmbientSoundPreset;
+    ambientVolume?: number;
     chunks: string[];
   }): Mp3ExportJobSnapshot {
     this.pruneExpiredJobs();
@@ -125,16 +151,22 @@ export class BookMp3ExportManager {
     const jobId = crypto.randomUUID();
     const title = sanitizeMetadataTag(params.title, 'ListenBook Audiobook');
     const author = sanitizeMetadataTag(params.author, 'ListenBook');
-    const fileName = sanitizeMp3Filename(title);
+    const album = sanitizeMetadataTag(params.album || params.title, 'ListenBook');
+    const fileName = sanitizeMp3Filename(params.fileName || title);
+    const ambientSound = parseAmbientPreset(params.ambientSound);
+    const ambientVolume = parseAmbientVolume(params.ambientVolume);
     const outputPath = this.safeExportPath(jobId, '.mp3');
 
     const job: InternalExportJob = {
       jobId,
       title,
       author,
+      album,
       fileName,
       voice: params.voice,
       bass: params.bass,
+      ambientSound,
+      ambientVolume,
       status: 'synthesizing',
       completed: 0,
       total: speakableChunks.length,
@@ -157,9 +189,12 @@ export class BookMp3ExportManager {
       jobId: job.jobId,
       title: job.title,
       author: job.author,
+      album: job.album,
       fileName: job.fileName,
       voice: job.voice,
       bass: job.bass,
+      ambientSound: job.ambientSound,
+      ambientVolume: job.ambientVolume,
       status: job.status,
       completed: job.completed,
       total: job.total,
@@ -213,14 +248,14 @@ export class BookMp3ExportManager {
         if (job.cancelled) return;
         chunkPaths.push(mp3Path);
         job.completed = i + 1;
-        // Reserve final 4% for final FFmpeg stitching & tagging
-        job.percent = Math.min(96, Math.round(((i + 1) / speakableChunks.length) * 96));
+        // Reserve final 6% for final FFmpeg stitching / ambient mix & tagging
+        job.percent = Math.min(94, Math.round(((i + 1) / speakableChunks.length) * 94));
         job.updatedAt = Date.now();
       }
 
       if (job.cancelled) return;
       job.status = 'merging';
-      job.percent = 97;
+      job.percent = 96;
       job.updatedAt = Date.now();
 
       const concatManifest = chunkPaths
@@ -228,7 +263,15 @@ export class BookMp3ExportManager {
         .join('\n');
       await fs.writeFile(listPath, concatManifest, 'utf8');
 
-      await this.concatMp3Files(listPath, tmpOutPath, job.title, job.author);
+      await this.concatMp3Files(
+        listPath,
+        tmpOutPath,
+        job.title,
+        job.author,
+        job.album,
+        job.ambientSound,
+        job.ambientVolume
+      );
 
       if (job.cancelled) {
         await fs.unlink(tmpOutPath).catch(() => {});
@@ -237,7 +280,7 @@ export class BookMp3ExportManager {
 
       const stat = await fs.stat(tmpOutPath);
       if (stat.size < 256) {
-        throw new Error('Generated MP3 audiobook file was unexpectedly empty.');
+        throw new Error('Generated MP3 file was unexpectedly empty.');
       }
 
       await fs.rename(tmpOutPath, job.outputPath);
@@ -251,7 +294,7 @@ export class BookMp3ExportManager {
       job.error =
         err instanceof Error
           ? err.message
-          : 'Failed to convert book into an MP3 file.';
+          : 'Failed to convert chapter into an MP3 file.';
       job.updatedAt = Date.now();
       await fs.unlink(tmpOutPath).catch(() => {});
     } finally {
@@ -259,42 +302,60 @@ export class BookMp3ExportManager {
     }
   }
 
+  private buildAmbientLavfiSpec(
+    preset: AmbientSoundPreset,
+    volume: number
+  ): { lavfiInput: string; filterChain: string } | null {
+    if (preset === 'off') return null;
+    const vol = Math.max(0.03, Math.min(0.32, volume));
+
+    if (preset === 'rain') {
+      const gain = (vol * 0.42).toFixed(4);
+      return {
+        lavfiInput: 'anoisesrc=color=pink:sample_rate=44100:amplitude=0.45',
+        filterChain: `[1:a]highpass=f=180,lowpass=f=1350,volume=${gain}[amb];[0:a]volume=0.96[v];[v][amb]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.96[out]`,
+      };
+    }
+
+    if (preset === 'brown') {
+      const gain = (vol * 0.48).toFixed(4);
+      return {
+        lavfiInput: 'anoisesrc=color=brown:sample_rate=44100:amplitude=0.45',
+        filterChain: `[1:a]lowpass=f=360,volume=${gain}[amb];[0:a]volume=0.96[v];[v][amb]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.96[out]`,
+      };
+    }
+
+    if (preset === 'breeze') {
+      const gain = (vol * 0.36).toFixed(4);
+      return {
+        lavfiInput: 'anoisesrc=color=pink:sample_rate=44100:amplitude=0.4',
+        filterChain: `[1:a]highpass=f=220,lowpass=f=760,volume=${gain}[amb];[0:a]volume=0.96[v];[v][amb]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.96[out]`,
+      };
+    }
+
+    // 'warmth': gentle Cmaj9 harmonic pad (C3 + G3 + B3 + D4)
+    const gain = (vol * 0.24).toFixed(4);
+    return {
+      lavfiInput:
+        'aevalsrc=0.32*sin(2*PI*130.81*t)+0.24*sin(2*PI*196*t)+0.14*sin(2*PI*246.94*t)+0.10*sin(2*PI*293.66*t):s=44100',
+      filterChain: `[1:a]lowpass=f=540,volume=${gain}[amb];[0:a]volume=0.96[v];[v][amb]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.96[out]`,
+    };
+  }
+
   private async concatMp3Files(
     listPath: string,
     outputPath: string,
     title: string,
-    author: string
+    author: string,
+    album: string,
+    ambientSound: AmbientSoundPreset,
+    ambientVolume: number
   ): Promise<void> {
-    // All cached chunks share identical 44.1kHz mono 128kbps MP3 parameters, so
-    // stream-copy concat + fresh Xing/ID3v2.3 headers completes in < 1 second with zero loss.
-    const runFfmpeg = (codecArgs: string[]) =>
+    const execFfmpeg = (args: string[]) =>
       new Promise<void>((resolve, reject) => {
         execFile(
           'ffmpeg',
-          [
-            '-y',
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-f',
-            'concat',
-            '-safe',
-            '0',
-            '-i',
-            listPath,
-            ...codecArgs,
-            '-write_xing',
-            '1',
-            '-id3v2_version',
-            '3',
-            '-metadata',
-            `title=${title}`,
-            '-metadata',
-            `artist=${author}`,
-            '-metadata',
-            'album=ListenBook',
-            outputPath,
-          ],
+          args,
           { timeout: 180_000 },
           (err, _stdout, stderr) => {
             if (err) {
@@ -307,11 +368,81 @@ export class BookMp3ExportManager {
         );
       });
 
+    const metaArgs = [
+      '-write_xing',
+      '1',
+      '-id3v2_version',
+      '3',
+      '-metadata',
+      `title=${title}`,
+      '-metadata',
+      `artist=${author}`,
+      '-metadata',
+      `album=${album}`,
+    ];
+
+    const ambientSpec = this.buildAmbientLavfiSpec(ambientSound, ambientVolume);
+    if (ambientSpec) {
+      try {
+        await execFfmpeg([
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          listPath,
+          '-f',
+          'lavfi',
+          '-i',
+          ambientSpec.lavfiInput,
+          '-filter_complex',
+          ambientSpec.filterChain,
+          '-map',
+          '[out]',
+          '-ar',
+          '44100',
+          '-ac',
+          '1',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '128k',
+          ...metaArgs,
+          outputPath,
+        ]);
+        return;
+      } catch {
+        // Fallback to clean voice-only merge if lavfi filter fails on an environment build
+      }
+    }
+
+    const baseConcatArgs = (codecArgs: string[]) => [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      listPath,
+      ...codecArgs,
+      ...metaArgs,
+      outputPath,
+    ];
+
     try {
-      await runFfmpeg(['-c:a', 'copy']);
+      await execFfmpeg(baseConcatArgs(['-c:a', 'copy']));
     } catch {
-      // Fallback to clean re-encode if chunk formats ever differed
-      await runFfmpeg(['-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k']);
+      await execFfmpeg(
+        baseConcatArgs(['-ar', '44100', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k'])
+      );
     }
   }
 }
+
